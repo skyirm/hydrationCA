@@ -5,13 +5,13 @@ HydratiCA 的独立复现与扩展。HydratiCA 是 Bullard（NIST / Texas A&M）
 - 算法：Bullard, *Modelling Simul. Mater. Sci. Eng.* **15** (2007) 711–738
 - 并行化与验证算例：Bullard 等, *MSME* **18** (2010) 025007
 
-## 当前状态（v0.1.0）
+## 当前状态（v0.2.0）
 
 | 已实现并验证 | 尚未实现 |
 |---|---|
-| 溶解/沉淀（DISS/PREC）、均相反应（HOMO）；完全混合与随机游走传输；Davies / 扩展 Debye–Hückel 活度；温度依赖（细致平衡精确成立） | 成核；多固相及多固相产物反应（C₃S → C-S-H + CH）；真实水泥化学；热力学数据库导入；并行 |
-| 2007 年论文算例 1/3/5/6 全部对上；2010 年 CH/纯水 100³ 算例三个温度的速率偏差 ≤ 0.5%、平衡浓度偏差 ≤ 0.1% | 钙矾石算例、算例 7（MO 水化） |
-| NumPy 参考引擎 + C++/Cython 内核（同语义，交叉一致）；`pip install -e .`；10 项回归测试 | 100³ 每步 27 ms，待优化 |
+| 溶解/沉淀（DISS/PREC）、均相反应（HOMO）、**成核（式 18–19，均相/异相）**、产物层钝化；完全混合与随机游走传输；Davies / 扩展 Debye–Hückel 活度；温度依赖（细致平衡精确成立） | 多固相及多固相产物反应（C₃S → C-S-H + CH）；真实水泥化学；热力学数据库导入；并行 |
+| 2007 年论文算例 1/3/5/6 全部对上；算例 7（成核）定性复现；2010 年 CH/纯水 100³ 算例三个温度的速率偏差 ≤ 0.5%、平衡浓度偏差 ≤ 0.1% | 钙矾石算例 |
+| NumPy 参考引擎 + C++/Cython 内核（同语义，交叉一致）；`pip install -e .`；16 项回归测试 | 100³ 每步 27 ms，待优化 |
 
 详细结果与路线图见 [docs/PROGRESS.md](docs/PROGRESS.md)。
 
@@ -25,14 +25,15 @@ hydratica/            代码包
   simulation.py       统一门面 Simulation(engine="auto"|"cpp"|"numpy")
   verify_2007.py      论文算例 1/3/5/6
   ch_case_2010.py     2010 年 CH/纯水 100³ 算例（--walk 随机游走演示）
-tests/                pytest 回归测试
+  nucleation_case_2007_ex7.py   算例 7：成核与微结构（有种 / 无种）
+tests/                pytest 回归测试（16 项）
 docs/
   ARCHITECTURE.md     架构设计、数据模型、时间步算法、与论文的差异、扩展路线 E1–E8
   PROGRESS.md         进度、验证结果、技术债、换机恢复指南
   文献索引.md          论文清单（Zotero key、DOI、本地 PDF）
   精读报告/           8 方向对比、水平集三部曲与 AI 驱动、HydratiCA 算法复现笔记
   papers/             HydratiCA 谱系原始论文 PDF（9 篇）
-  results/            100³ 运行输出
+  results/            100³ 与算例 7 的运行输出
 ```
 
 ## 快速开始
@@ -40,9 +41,10 @@ docs/
 ```bash
 pip install -r requirements.txt
 pip install -e .                     # 构建内核（无 C++ 编译器时：HYDRATICA_NO_CPP=1 pip install -e .）
-python -m pytest                     # 10 项回归测试，约 20 s
+python -m pytest                     # 16 项回归测试，约 25 s
 python -m hydratica.verify_2007      # 2007 年论文四个算例，约 1 分钟
 python -m hydratica.ch_case_2010     # 100³，三个温度，约 8 分钟（C++ 内核）
+python -m hydratica.nucleation_case_2007_ex7 --quick   # 成核算例，约 1 分钟
 ```
 
 改过 `hydratica/cpp/core.hpp` 或 `.pyx` 后：`python -m hydratica.cpp.build`。

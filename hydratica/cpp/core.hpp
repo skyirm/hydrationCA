@@ -19,6 +19,11 @@ struct Rxn {
   int rspec[8], rnu[8], pspec[8], pnu[8];
   double k = 0.0;    // rate constant at T, SI
   double kpow = 0.0; // k xi^(n-1)  (HOMO) | k/(xi lam) (DISS) | k xi^(n-1)/lam (PREC)
+  double K298 = 0.0, dH_rx = 0.0, Keq_T = 0.0;   // equilibrium constant of the pair (mol m^-3 scale)
+  int nuc_mode = 0;  // 0 none | 1 homogeneous | 2 heterogeneous (on the surfaces of nucph)
+  double nuc_k0 = 0.0, nuc_W = 0.0;
+  int n_nucph = 0;
+  int nucph[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 };
 
 inline double falling(double N, int nu) {
@@ -62,12 +67,16 @@ class Engine {
   void add_species(double d, double z, double a) { D.push_back(d); z2.push_back(z); ka.push_back(a); }
   void add_phase(double nfull) { Nfull.push_back(nfull); }
   void add_reaction(int kind, int phase, double k, int nr, int np, const int* rspec, const int* rnu,
-                    const int* pspec, const int* pnu) {
+                    const int* pspec, const int* pnu, double K298, double dH_rx, int nuc_mode, double nuc_k0,
+                    double nuc_W, const int* nucph, int n_nucph) {
     Rxn r;
     r.kind = kind; r.phase = phase; r.k = k; r.nr = nr; r.np = np;
+    r.K298 = K298; r.dH_rx = dH_rx; r.nuc_mode = nuc_mode; r.nuc_k0 = nuc_k0; r.nuc_W = nuc_W;
+    r.n_nucph = n_nucph < 8 ? n_nucph : 8;
     for (int i = 0; i < 8; ++i) {
       r.rspec[i] = i < nr ? rspec[i] : 0; r.rnu[i] = i < nr ? rnu[i] : 0;
       r.pspec[i] = i < np ? pspec[i] : 0; r.pnu[i] = i < np ? pnu[i] : 0;
+      r.nucph[i] = i < r.n_nucph ? nucph[i] : 0;
     }
     rxns.push_back(r);
   }
@@ -99,6 +108,7 @@ class Engine {
       for (int i = 0; i < r.nr; ++i) n += r.rnu[i];
       if (r.kind == DISS) r.kpow = r.k / (xi * lam);
       else r.kpow = r.k * std::pow(xi, n - 1) * (r.kind == PREC ? 1.0 / lam : 1.0);
+      r.Keq_T = r.K298 > 0.0 ? r.K298 * std::exp(-r.dH_rx / 8.314462618 * (1.0 / T - 1.0 / 298.15)) : 0.0;  // Eq. 42
     }
   }
 
@@ -138,8 +148,10 @@ class Engine {
       for (int x = 0; x < ns; ++x) {
         uint8_t f = 0;
         if (Npp[x] > 0.0)
-          for (int d = 0; d < 6; ++d)
-            if (Npp[nb(x, d)] == 0.0) { f = 1; break; }
+          for (int d = 0; d < 6; ++d) {
+            int y = nb(x, d);
+            if (Npp[y] == 0.0 && !isfull[y]) { f = 1; break; }   // neighbour with pore space and no p
+          }
         ifc[x] = f;
       }
     }
@@ -244,7 +256,7 @@ class Engine {
         int chosen = -1, ne = 0;
         for (int d = 0; d < 6; ++d) {
           int y = nb(x, d);
-          if (Npp[y] == 0.0) { if ((long)(unif(rng) * (double)(++ne)) == 0) chosen = y; }
+          if (Npp[y] == 0.0 && !isfull[y]) { if ((long)(unif(rng) * (double)(++ne)) == 0) chosen = y; }
         }
         s = chosen;
       }
@@ -267,6 +279,72 @@ class Engine {
     return r.kpow * f;
   }
 
+  // ---------------------------------------------------------------- nucleation (Eqs. 13, 18, 19)
+  std::vector<int32_t> n_idx;
+  long long nucleation_events = 0;
+
+  void nuc_sites(const Rxn& r) {
+    n_idx.clear();
+    for (int x = 0; x < ns; ++x) {
+      if (isfull[x] || Np[(size_t)r.phase * ns + x] != 0.0) continue;   // pore space and no template
+      if (r.nuc_mode == 2) {                                             // adjacent to a catalysing surface
+        bool adj = false;
+        for (int d = 0; d < 6 && !adj; ++d) {
+          int y = nb(x, d);
+          if (r.n_nucph == 0) {                                          // none given: any other solid phase
+            for (int q = 0; q < nphase; ++q)
+              if (q != r.phase && Np[(size_t)q * ns + y] > 0.0) { adj = true; break; }
+          } else {
+            for (int q = 0; q < r.n_nucph; ++q)
+              if (Np[(size_t)r.nucph[q] * ns + y] > 0.0) { adj = true; break; }
+          }
+        }
+        if (!adj) continue;
+      }
+      n_idx.push_back(x);
+    }
+  }
+  inline double k_nuc(const Rxn& r, double lnK) const {
+    if (!(lnK > 0.0)) return 0.0;                                        // K <= 1: no nucleation
+    return r.nuc_k0 * (r.nuc_W > 0.0 ? std::exp(-r.nuc_W / (T * T * T * lnK * lnK)) : 1.0);
+  }
+  inline double rho_nuc_site(const Rxn& r, int x) const {
+    if (!(r.Keq_T > 0.0)) return 0.0;
+    double lnK = -std::log(r.Keq_T), f = 1.0;
+    int n = 0;
+    for (int i = 0; i < r.nr; ++i) {
+      int s = r.rspec[i], nu = r.rnu[i];
+      n += nu;
+      double a = gamma[s] * xi * Ns[(size_t)s * ns + x];
+      if (!(a > 0.0)) return 0.0;
+      lnK += nu * std::log(a);
+      f *= falling(Ns[(size_t)s * ns + x], nu);
+    }
+    return k_nuc(r, lnK) * std::pow(xi, n - 1) * f;
+  }
+  inline double rho_nuc_mean(const Rxn& r) const {
+    if (!(r.Keq_T > 0.0) || n_liq == 0) return 0.0;
+    double lnK = -std::log(r.Keq_T), f = 1.0;
+    int n = 0;
+    for (int i = 0; i < r.nr; ++i) {
+      int s = r.rspec[i], nu = r.rnu[i];
+      n += nu;
+      double a = gamma[s] * xi * totals[s] / n_liq;
+      if (!(a > 0.0)) return 0.0;
+      lnK += nu * std::log(a);
+      f *= falling(totals[s] / n_liq, nu);
+    }
+    return k_nuc(r, lnK) * std::pow(xi, n - 1) * f;
+  }
+  double rho_nuc_max(const Rxn& r) {
+    nuc_sites(r);
+    if (n_idx.empty()) return 0.0;
+    if (uniform_state()) return rho_nuc_mean(r);
+    double rm = 0.0;
+    for (int x : n_idx) rm = std::max(rm, rho_nuc_site(r, x));
+    return rm;
+  }
+
   double rho_max_all() {
     double rm = 0.0;
     const bool uni = uniform_state();
@@ -282,6 +360,7 @@ class Engine {
         src(r.phase);
         for (size_t i = 0; i < p_idx.size(); ++i) rm = std::max(rm, rho_site(j, p_src[i]));
       }
+      if (r.nuc_mode) rm = std::max(rm, rho_nuc_max(r));
     }
     return rm;
   }
@@ -330,7 +409,7 @@ class Engine {
         }
       } else {  // PREC: same sites as DISS; reactants paid by src (or by the totals in uniform mode)
         src(r.phase);
-        if (p_idx.empty()) continue;
+        if (!p_idx.empty()) {                 // (growth needs a template; nucleation below does not)
         const double pu = uni ? rho_mean(j) * tau_ : 0.0;
         for (size_t i = 0; i < p_idx.size(); ++i) {
           const int x = p_idx[i], s = p_src[i];
@@ -355,7 +434,7 @@ class Engine {
               int chosen = -1, ne = 0;
               for (int d = 0; d < 6; ++d) {
                 int z = nb(x, d);
-                if (Np[(size_t)r.phase * ns + z] == 0.0 && (long)(unif(rng) * (double)(++ne)) == 0) chosen = z;
+                if (Np[(size_t)r.phase * ns + z] == 0.0 && !isfull[z] && (long)(unif(rng) * (double)(++ne)) == 0) chosen = z;
               }
               y = chosen;
             }
@@ -363,6 +442,31 @@ class Engine {
           }
           if (uni) for (int q = 0; q < r.nr; ++q) totals[r.rspec[q]] -= (double)(cnt * r.rnu[q]);
           else for (int q = 0; q < r.nr; ++q) Ns[(size_t)r.rspec[q] * ns + s] -= (double)(cnt * r.rnu[q]);
+        }
+        }
+        if (r.nuc_mode) {   // nucleation channel: no template -> one nucleus (one cell) per site and step
+          nuc_sites(r);
+          const double pu = uni ? rho_nuc_mean(r) * tau_ : 0.0;
+          for (int x : n_idx) {
+            const double p = uni ? pu : rho_nuc_site(r, x) * tau_;
+            if (!(p > 0.0)) continue;                   // p >= 1: certain
+            if (p < 1.0 && !(unif(rng) < p)) continue;
+            if (uni) {
+              bool ok = true;
+              for (int q = 0; q < r.nr; ++q)
+                if ((long)std::floor(totals[r.rspec[q]] / r.rnu[q]) < 1) ok = false;
+              if (!ok) { violated = true; continue; }
+              for (int q = 0; q < r.nr; ++q) totals[r.rspec[q]] -= (double)r.rnu[q];
+            } else {
+              bool ok = true;
+              for (int q = 0; q < r.nr; ++q)
+                if (Ns[(size_t)r.rspec[q] * ns + x] < (double)r.rnu[q]) ok = false;
+              if (!ok) { violated = true; continue; }
+              for (int q = 0; q < r.nr; ++q) Ns[(size_t)r.rspec[q] * ns + x] -= (double)r.rnu[q];
+            }
+            *P(r.phase, x) += 1.0;
+            ++nucleation_events;
+          }
         }
       }
     }

@@ -27,11 +27,15 @@ _ACT = {"ideal": 0, "davies": 1, "edh": 2}
 
 
 def _split(r):
+    """Reaction -> arguments of Core.add_reaction (C++ kernel)."""
     rs = list(r.reactants.keys())
     rn = list(r.reactants.values())
     ps = list(r.products.keys())
     pn = list(r.products.values())
-    return rs, rn, ps, pn
+    nuc = r.nuc
+    mode = 0 if nuc is None else (1 if nuc.mode == "homo" else 2)
+    nph = [] if nuc is None else list(nuc.phases or [])
+    return rs, rn, ps, pn, (r.K298 or 0.0), r.dH_rx, mode, (nuc.k0 if nuc else 0.0), (nuc.W_tilde if nuc else 0.0), nph
 
 
 class Simulation:
@@ -61,8 +65,7 @@ class Simulation:
             for p in phases:
                 self.core.add_phase(float(max(1, int(round(1.0 / (xi * p.molar_volume))))))
             for r in reactions:
-                rs, rn, ps, pn = _split(r)
-                self.core.add_reaction(int(r.kind), int(r.phase), float(r.k(T)), rs, rn, ps, pn)
+                self.core.add_reaction(int(r.kind), int(r.phase), float(r.k(T)), *_split(r))
             self.core.finalize()
 
     # ------------------------------------------------------------------ state
@@ -109,8 +112,14 @@ class Simulation:
     def overdraft(self):
         return self._np.overdraft if self.core is None else self.core.overdraft
 
+    @property
+    def nucleation_events(self):
+        return self._np.nucleation_events if self.core is None else self.core.nucleation_events
+
     def set_solids(self, phase, mask):
-        Np = np.zeros((self.nphase, self.ns))
+        """Fill the sites selected by `mask` (any shape) completely with `phase`; other phases untouched."""
+        Np = self.Np
+        Np[phase] = 0.0
         Np[phase, np.asarray(mask, dtype=bool).ravel()] = self.Nfull[phase]
         self.Np = Np
         if self.core is not None:   # make n_liq / interface consistent before the first step
@@ -118,6 +127,8 @@ class Simulation:
             full = self.is_full()
             Ns[:, full] = 0.0
             self.core.set_Ns(Ns)
+        else:
+            self._np._flags()
 
     def set_concentration(self, s, c):
         if self.core is None:
@@ -145,8 +156,8 @@ class Simulation:
 
     # ------------------------------------------------------------------ run
     def run(self, t_end, sample_every=1, max_steps=None):
-        """Advance to t_end; returns dict(t, totals[nsamp, nspec], solid[nsamp, nphase], n_iface, tau)."""
-        T, TOT, SOL, NIF, TAU = [], [], [], [], []
+        """Advance to t_end; returns dict(t, totals[nsamp, nspec], solid[nsamp, nphase], n_iface, tau, nuc)."""
+        T, TOT, SOL, NIF, TAU, NUC = [], [], [], [], [], []
 
         def rec():
             T.append(self.t)
@@ -155,6 +166,7 @@ class Simulation:
                         else [self.core.solid_total(p) for p in range(self.nphase)])
             NIF.append([self.n_interface(p) for p in range(self.nphase)])
             TAU.append(self._np.tau if self.core is None else self.core.tau)
+            NUC.append(self.nucleation_events)
 
         rec()
         while self.t < t_end - 1e-15:
@@ -169,4 +181,4 @@ class Simulation:
         return {"t": np.asarray(T), "totals": np.asarray(TOT, dtype=float).reshape(len(T), self.nspec),
                 "solid": np.asarray(SOL, dtype=float).reshape(len(T), self.nphase),
                 "n_iface": np.asarray(NIF, dtype=np.int64).reshape(len(T), self.nphase),
-                "tau": np.asarray(TAU, dtype=float)}
+                "tau": np.asarray(TAU, dtype=float), "nuc": np.asarray(NUC, dtype=np.int64)}

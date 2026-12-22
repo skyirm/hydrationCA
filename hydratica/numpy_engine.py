@@ -2,14 +2,16 @@
 
 One time step (operator splitting, synchronous update):
   1. complete mixing (layout) OR  random walk of every solute cell,
-  2. reaction step: every (site, reaction) propensity rho is converted to a probability
+  2. reaction step: every (site, channel) propensity rho is converted to a probability
      p = rho * tau;  cnt = floor(p) + Bernoulli(p - floor(p))  events are executed
      (the "m-times" rule of the paper, so p may exceed 1).
 
-Propensities (p per unit tau), c = xi * N  (xi = mol per cell):
+A CHANNEL is a reaction, or the nucleation channel of a PREC reaction (Eqs. 18-19) that
+carries a Nucleation object.  Propensities (p per unit tau), c = xi * N:
   HOMO  rho = k xi^(n-1)              prod_i gamma_i^nu_i (N_i)_nu          (n = order)
   DISS  rho = k / (xi lam)            (one solid cell per event)
   PREC  rho = k xi^(n-1) / lam        prod_i gamma_i^nu_i (N_i)_nu
+  NUC   rho = k_nuc xi^(n-1)          prod_i (N_i)_nu_i,   k_nuc = k0 exp[-W~/(T^3 ln^2 K)]
 (N_i)_nu is the falling factorial N(N-1)...(N-nu+1) = the mass-action term (Eq. 6).
 
 NOTE on DISS: Eq. (10) of the paper, taken literally, gives k tau / lam for a pure solid
@@ -18,16 +20,23 @@ NOTE on DISS: Eq. (10) of the paper, taken literally, gives k tau / lam for a pu
 of xi must count SOLUTE reactants only, which is what is implemented here.
 
 INTERFACE.  For a solid phase p the interface sites are the sites that hold solid and have at
-least one empty (Np == 0) nearest neighbour.  DISS and PREC act on the same set, so
-dissolution and precipitation always have equal areas and the equilibrium state satisfies K
-exactly.  Solutes never sit on full sites, so a precipitation event at a full interface site
-takes its reactants from (and puts the new solid cell into) one of its empty neighbours: that
-is growth outward into the pore.  Elsewhere the reactants are taken from the site itself.
+least one nearest neighbour that holds no p AND is not full (pore space).  DISS and PREC act
+on the same set, so dissolution and precipitation always have equal areas and the equilibrium
+state satisfies K exactly; a site of p surrounded by full sites of another phase (a product
+layer) is not an interface site and cannot dissolve (passivation).  Solutes never sit on full
+sites, so a precipitation event at a full interface site takes its reactants from (and puts
+the new solid cell into) one of its empty neighbours: that is growth outward into the pore.
+Elsewhere the reactants are taken from the site itself.
+
+NUCLEATION.  A PREC reaction with `nuc` also acts on liquid sites that hold no template of
+its phase: all of them ("homo") or those adjacent to the surfaces of `nuc.phases` ("hetero").
+One event creates one solid cell there (at most one nucleus per site and step); the site then
+is an interface site and grows by ordinary PREC.
 """
 import math
 import numpy as np
 
-from .chemistry import HOMO, DISS, PREC, Activity
+from .chemistry import HOMO, DISS, PREC, Activity, k_nucleation
 
 
 def _falling(N, nu):
@@ -55,6 +64,7 @@ class NumPyEngine:
         self.z2 = [s.charge ** 2 for s in self.solutes]
         self.ka = [s.kielland_a for s in self.solutes]
         self.kT = np.array([r.k(T) for r in self.rxns], dtype=float)
+        self.KeqT = [r.K(T) for r in self.rxns]
         self.transport, self.mix_style, self.p_max, self.tau_max = transport, mix_style, float(p_max), float(tau_max)
         self.act = Activity(activity)
         self.rng = np.random.default_rng(seed)
@@ -65,11 +75,12 @@ class NumPyEngine:
         self.Ns = np.zeros((self.nspec, self.ns))
         self.Np = np.zeros((self.nphase, self.ns))
         self.t, self.nsteps, self.tau, self.rho_max, self.n_liq = 0.0, 0, 0.0, 0.0, 0
-        self.overdraft = 0          # cells that could not be paid for (should stay 0)
+        self.overdraft, self.nucleation_events = 0, 0
         self._flags()
 
     # ------------------------------------------------------------------ state
     def set_solids(self, phase, mask):
+        mask = np.asarray(mask, dtype=bool).ravel()
         self.Np[phase] = 0.0
         self.Np[phase, mask] = self.Nfull[phase]
         self._flags()
@@ -91,10 +102,11 @@ class NumPyEngine:
         fill = sum(self.Np[p] / self.Nfull[p] for p in range(self.nphase))
         self.isfull = fill >= 1.0 - 1e-9
         self.n_liq = int((~self.isfull).sum())
+        nb_free = ~self.isfull[self.nbr]                     # [6, ns]: neighbour has pore space
         self.iface, self._src_cache = [], {}
         for p in range(self.nphase):
             Npp = self.Np[p]
-            self.iface.append((Npp > 0) & (Npp[self.nbr] == 0).any(axis=0))
+            self.iface.append((Npp > 0) & ((Npp[self.nbr] == 0) & nb_free).any(axis=0))
 
     def _src(self, phase):
         """Interface sites of `phase` and, for each, the site that feeds a precipitation
@@ -106,7 +118,7 @@ class NumPyEngine:
         full = self.isfull[idx]
         if full.any():
             fx = idx[full]
-            emp = self.Np[phase][self.nbr[:, fx]] == 0                     # [6, m], at least one True per site
+            emp = (self.Np[phase][self.nbr[:, fx]] == 0) & (~self.isfull[self.nbr[:, fx]])   # [6, m]
             d = (emp.cumsum(axis=0) > self.rng.integers(0, emp.sum(axis=0))[None, :]).argmax(axis=0)
             src[full] = self.nbr[d, fx]
         self._src_cache[phase] = (idx, src)
@@ -115,6 +127,18 @@ class NumPyEngine:
     def _gamma(self):
         cmean = self.Ns.sum(axis=1) * self.xi / max(self.n_liq, 1)
         self.gamma = np.array(self.act.gamma(cmean, self.z2, self.ka, self.T))
+
+    def _channels(self):
+        if getattr(self, "_chan", None) is None:
+            self._chan = []
+            for j, r in enumerate(self.rxns):
+                self._chan.append((j, False))
+                if r.kind == PREC and r.nuc is not None:
+                    self._chan.append((j, True))
+        return self._chan
+
+    def _uniform(self):
+        return self.transport == "mix" and self.mix_style == "mean"
 
     # ------------------------------------------------------------------ transport
     def _layout(self):
@@ -147,23 +171,50 @@ class NumPyEngine:
                 pos = np.concatenate([pos[~mv], tgt])
             self.Ns[s] = np.bincount(pos, minlength=self.ns).astype(np.float64)
 
-    # ------------------------------------------------------------------ reactions
+    # ------------------------------------------------------------------ propensities
+    def _nuc_mask(self, r):
+        nuc, p = r.nuc, r.phase
+        m = (~self.isfull) & (self.Np[p] == 0)
+        if nuc.mode == "hetero":
+            on = np.zeros(self.ns, dtype=bool)
+            for q in (nuc.phases or [q for q in range(self.nphase) if q != p]):
+                on |= self.Np[q] > 0
+            m &= on[self.nbr].any(axis=0)
+        return m
+
     def _all_rho(self):
         rhos, masks = [], []
-        for j, r in enumerate(self.rxns):
-            k = self.kT[j]
-            if r.kind == HOMO:
+        for j, is_nuc in self._channels():
+            r = self.rxns[j]
+            if is_nuc:
+                nuc = r.nuc
+                mask = self._nuc_mask(r)
+                idx = np.nonzero(mask)[0]
+                rho = np.zeros(self.ns)
+                Keq = self.KeqT[j]
+                if idx.size and Keq is not None:
+                    lnK = -math.log(Keq)
+                    f = np.full(idx.size, self.xi ** (r.order - 1))
+                    for s, nu in r.reactants.items():
+                        a = self.gamma[s] * self.xi * self.Ns[s, idx]
+                        with np.errstate(divide="ignore", invalid="ignore"):
+                            lnK = lnK + nu * np.log(a)
+                        f *= _falling(self.Ns[s, idx], nu)
+                    lnK = np.where(np.isfinite(lnK), lnK, -np.inf)
+                    kn = np.where(lnK > 0, nuc.k0 * np.exp(-nuc.W_tilde / (self.T ** 3 * lnK ** 2)), 0.0)
+                    rho[idx] = kn * f
+            elif r.kind == HOMO:
                 mask = ~self.isfull
-                rho = np.full(self.ns, k * self.xi ** (r.order - 1))
+                rho = np.full(self.ns, self.kT[j] * self.xi ** (r.order - 1))
                 for s, nu in r.reactants.items():
                     rho *= self.gamma[s] ** nu * _falling(self.Ns[s], nu)
             elif r.kind == DISS:
                 mask = self.iface[r.phase]
-                rho = np.full(self.ns, k / (self.xi * self.lam))
+                rho = np.full(self.ns, self.kT[j] / (self.xi * self.lam))
             else:  # PREC
                 idx, src = self._src(r.phase)
                 rho = np.zeros(self.ns)
-                f = np.full(idx.size, k * self.xi ** (r.order - 1) / self.lam)
+                f = np.full(idx.size, self.kT[j] * self.xi ** (r.order - 1) / self.lam)
                 for s, nu in r.reactants.items():
                     f *= self.gamma[s] ** nu * _falling(self.Ns[s, src], nu)
                 rho[idx] = f
@@ -182,25 +233,14 @@ class NumPyEngine:
             self.overdraft += int(-self.Ns[neg].sum())
             self.Ns[neg] = 0.0
 
-    def _apply(self, r, rho, mask, tau):
-        """Apply one reaction over one step.  Returns True if more solute reactants were
+    def _apply(self, j, is_nuc, rho, mask, tau):
+        """Apply one channel over one step.  Returns True if more solute reactants were
         wanted than are available (a sign that tau is too large; triggers a rollback).
         In uniform mode (complete mixing with mean concentrations) solutes are settled
         through the totals and spread evenly over the liquid sites."""
+        r = self.rxns[j]
         violated = False
-        uni = self.transport == "mix" and self.mix_style == "mean"
-        if r.kind == PREC:
-            idx, src = self._src(r.phase)
-            sel = rho[idx] > 0
-            idx, src = idx[sel], src[sel]
-        else:
-            idx = np.nonzero(mask & (rho > 0))[0]
-            src = idx
-        if idx.size == 0:
-            return False
-        p = rho[idx] * tau
-        fl = np.floor(p)
-        cnt = (fl + (self.rng.random(idx.size) < (p - fl))).astype(np.int64)
+        uni = self._uniform()
 
         def total_short(stoich, need):
             return any(int(math.floor(self.Ns[s].sum() / nu)) < need for s, nu in stoich.items())
@@ -208,6 +248,52 @@ class NumPyEngine:
         def settle(stoich, n):
             for s, nu in stoich.items():
                 self.Ns[s, ~self.isfull] += n * nu / max(self.n_liq, 1)
+
+        def draw(mask_, rho_):
+            idx = np.nonzero(mask_ & (rho_ > 0))[0]
+            if idx.size == 0:
+                return idx, None
+            p = rho_[idx] * tau
+            fl = np.floor(p)
+            return idx, (fl + (self.rng.random(idx.size) < (p - fl))).astype(np.int64)
+
+        if is_nuc:
+            idx, cnt = draw(mask, rho)
+            if cnt is None:
+                return False
+            cnt = np.minimum(cnt, 1)                       # at most one nucleus per site and step
+            if uni:
+                need = int(cnt.sum())
+                if need and total_short(r.reactants, need):
+                    return True
+                settle(r.reactants, -need)
+            else:
+                for s, nu in r.reactants.items():
+                    cap = np.floor(self.Ns[s, idx] / nu).astype(np.int64)
+                    violated |= bool((cap < cnt).any())
+                    cnt = np.minimum(cnt, cap)
+                self._pay(r, idx, cnt)
+            self.Np[r.phase, idx] += cnt
+            self.nucleation_events += int(cnt.sum())
+            return violated
+
+        if r.kind == PREC:
+            idx, src = self._src(r.phase)
+            sel = rho[idx] > 0
+            idx, src = idx[sel], src[sel]
+            p = rho[idx] * tau if idx.size else None
+        else:
+            idx, src = mask, None
+        if r.kind == PREC:
+            if idx.size == 0:
+                return False
+            fl = np.floor(p)
+            cnt = (fl + (self.rng.random(idx.size) < (p - fl))).astype(np.int64)
+        else:
+            idx, cnt = draw(mask, rho)
+            if cnt is None:
+                return False
+            src = idx
 
         if r.kind == DISS:
             ph = r.phase
@@ -219,7 +305,7 @@ class NumPyEngine:
         elif r.kind == HOMO:
             if uni:
                 need = int(cnt.sum())
-                if total_short(r.reactants, need):
+                if need and total_short(r.reactants, need):
                     return True
                 settle(r.reactants, -need)
                 settle(r.products, need)
@@ -236,7 +322,7 @@ class NumPyEngine:
             ph = r.phase
             if uni:
                 need = int(cnt.sum())
-                if total_short(r.reactants, need):
+                if need and total_short(r.reactants, need):
                     return True
             else:
                 for s, nu in r.reactants.items():
@@ -257,7 +343,7 @@ class NumPyEngine:
     # ------------------------------------------------------------------ the time step
     def step(self, t_end, max_attempts=12):
         """One time step.  tau makes every propensity of the current state give p <= p_max,
-        but a reaction can create reactants for a later one within the same step (the two
+        but a channel can create reactants for a later one within the same step (the two
         directions of a fast complexation), so the step is checked afterwards and rolled
         back with a smaller tau if any p exceeded p_max."""
         self._flags()
@@ -285,8 +371,8 @@ class NumPyEngine:
                 self._gamma()
                 rhos, masks = self._all_rho()
             viol = False
-            for r, rho, mask in zip(self.rxns, rhos, masks):
-                viol |= self._apply(r, rho, mask, tau)
+            for (j, is_nuc), rho, mask in zip(self._channels(), rhos, masks):
+                viol |= self._apply(j, is_nuc, rho, mask, tau)
             self._flags()
             self._src_cache = {}
             self._gamma()
@@ -307,7 +393,7 @@ class NumPyEngine:
 
     def run(self, t_end, sample_every=1, max_steps=None):
         """Advance to t_end; returns a history dict of numpy arrays."""
-        hist = {k: [] for k in ("t", "totals", "solid", "n_iface", "tau")}
+        hist = {k: [] for k in ("t", "totals", "solid", "n_iface", "tau", "nuc")}
 
         def rec():
             hist["t"].append(self.t)
@@ -315,6 +401,7 @@ class NumPyEngine:
             hist["solid"].append(self.Np.sum(axis=1).copy())
             hist["n_iface"].append([int(m.sum()) for m in self.iface])
             hist["tau"].append(self.tau)
+            hist["nuc"].append(self.nucleation_events)
 
         rec()
         while self.t < t_end - 1e-15:

@@ -38,14 +38,35 @@ class Phase:
 
 
 @dataclass
+class Nucleation:
+    """Nucleation of the solid product of a PREC reaction (Bullard 2007, Eqs. 11-19).
+
+    A precipitation event needs a template (solid already present at the site).  Where there
+    is none, a stable nucleus must form first.  Per site and unit tau:
+        p_nuc = k_nuc xi^(n-1) prod_i (N_i)_nu_i                        (18)
+        k_nuc = k0 exp[ -W_tilde / (T^3 (ln K)^2) ]                     (19)
+        K = prod_i a_i^nu_i / K_eq  (saturation index; no nucleation for K <= 1)   (13)
+    Units: W_tilde in K^3; k0 in (mol m^-3)^(1-n) s^-1, because (18) has the same form as
+    the homogeneous rate law.  NOTE the paper quotes k0 = 2e11 "s^-1", which is not
+    dimensionally consistent with (18); see docs/PROGRESS.md (Example 7 cannot be
+    reproduced quantitatively from the paper).
+    """
+    k0: float
+    W_tilde: float
+    mode: str = "hetero"      # "homo": any liquid site; "hetero": liquid sites adjacent to `phases`
+    phases: tuple = ()        # solid phases whose surfaces catalyse nucleation; empty = any other phase
+
+
+@dataclass
 class Reaction:
     """kind HOMO: reactants (solutes) -> products (solutes), r = k * prod(a_react^nu)
                  k in (mol m^-3)^(1-n) s^-1
        kind DISS: 1 solid cell of `phase` -> products (solutes), r = k (per unit area)
        kind PREC: reactants (solutes) -> 1 solid cell of `phase`, r = k * prod(a_react^nu)
-                 k in mol^(1-n) m^(3n-2) s^-1
+                 k in mol^(1-n) m^(3n-2) s^-1;  `nuc` enables nucleation where no template exists
     Stoichiometries are per event: one event consumes nu cells of each solute reactant and
-    (dis)solves exactly ONE solid cell (a solid cell is xi*lam^3 mol of the phase)."""
+    (dis)solves exactly ONE solid cell (a solid cell is xi*lam^3 mol of the phase).
+    K298 / dH_rx are kept so that the saturation index K(T) of a nucleation can be computed."""
     kind: int
     reactants: Dict[int, int] = field(default_factory=dict)   # solute index -> nu
     products: Dict[int, int] = field(default_factory=dict)
@@ -54,6 +75,9 @@ class Reaction:
     dH_act: float = 0.0        # activation enthalpy of this direction, J/mol
     T298: float = 298.15
     name: str = ""
+    K298: float = None         # equilibrium constant (mol m^-3 scale) of the reversible pair
+    dH_rx: float = 0.0         # reaction enthalpy, J/mol (van't Hoff)
+    nuc: "Nucleation" = None   # only for PREC
 
     @property
     def order(self) -> int:
@@ -61,6 +85,18 @@ class Reaction:
 
     def k(self, T):
         return arrhenius(self.k298, self.dH_act, T, self.T298)
+
+    def K(self, T):
+        return None if self.K298 is None else vanthoff(self.K298, self.dH_rx, T)
+
+
+def k_nucleation(k0, W_tilde, T, K):
+    """Eq. (19).  K <= 1 (undersaturated) -> no nucleation."""
+    if K <= 1.0:
+        return 0.0
+    if W_tilde <= 0.0:
+        return k0
+    return k0 * math.exp(-W_tilde / (T ** 3 * math.log(K) ** 2))
 
 
 def arrhenius(k_ref, dH_act, T, T_ref=298.15):
@@ -85,14 +121,16 @@ def reverse(r_fwd: Reaction, K298: float, dH_rx: float = 0.0, name: str = None) 
     kind = PREC if r_fwd.kind == DISS else (DISS if r_fwd.kind == PREC else r_fwd.kind)
     return Reaction(kind=kind, reactants=dict(r_fwd.products), products=dict(r_fwd.reactants),
                     phase=r_fwd.phase, k298=r_fwd.k298 / K298, dH_act=r_fwd.dH_act - dH_rx,
-                    T298=r_fwd.T298, name=name or (r_fwd.name + "_rev"))
+                    T298=r_fwd.T298, name=name or (r_fwd.name + "_rev"), K298=K298, dH_rx=dH_rx)
 
 
 def dissolution_precipitation(phase, products: Dict[int, int], k_diss298: float, dH_diss: float,
-                              K298: float, dH_rx: float, name: str = "phase"):
-    """A DISS/PREC pair sharing one solid phase, so that k_diss(T)/k_prec(T) == K(T)."""
-    diss = Reaction(DISS, {}, dict(products), phase, k_diss298, dH_diss, name=name + "_diss")
+                              K298: float, dH_rx: float, name: str = "phase", nucleation=None):
+    """A DISS/PREC pair sharing one solid phase, so that k_diss(T)/k_prec(T) == K(T).
+    `nucleation` (a Nucleation) lets the solid form where no template exists."""
+    diss = Reaction(DISS, {}, dict(products), phase, k_diss298, dH_diss, name=name + "_diss", K298=K298, dH_rx=dH_rx)
     prec = reverse(diss, K298, dH_rx, name + "_prec")
+    prec.nuc = nucleation
     return diss, prec
 
 

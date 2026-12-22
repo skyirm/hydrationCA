@@ -104,7 +104,7 @@ def main(argv=None):
         argv.append("--compiler=mingw32")
     setup(name="hydratica_core", ext_modules=cythonize([make_extension()], language_level=3),
           cmdclass={"build_ext": make_build_ext()},
-          script_args=["build_ext", "--inplace"] + argv)   # argv: options of build_ext
+          script_args=["build_ext", "--build-lib", HERE, "--force"] + argv)   # argv: options of build_ext
 
 
 if __name__ == "__main__":

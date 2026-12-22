@@ -1,0 +1,27 @@
+engine: auto
+k0 = 3e-05 (mol/m3)^-2 s^-1 [our choice], W* = 2e+09 K^3 [paper], xi = 50 mol/cell [our choice]
+
+=== SEEDED: nucleation on one inert seed, complete mixing ===
+  engine cpp, 50^3 sites, 25957 steps for 300.0 s (6.71 ms/step, 174 s), overdraft 0
+  initial phi(MO) = 0.0511
+  first nucleation at t = 1 s, c_M = 101.7 mmol/L (paper seeded: 2 s, 151; unseeded: 0.1 s, mean 9.2 / local 125)
+  c_M maximum 822.1 mmol/L at t = 9.76 s (paper unseeded: 102 at 23 s); final c_M 48.5 mmol/L (equilibrium 11.81)
+  final phi: MO 0.0002, M(OH)2 0.0981;  nucleation events 52
+  remaining MO sites touching M(OH)2: 100 %;  no longer at an interface: 100 %
+
+=== UNSEEDED: nucleation on the MO surfaces, mix ===
+  engine cpp, 28^3 sites, 150 steps for 6.0 s (0.87 ms/step, 0 s), overdraft 0
+  initial phi(MO) = 0.0043
+  no nucleation
+  c_M maximum 27.4 mmol/L at t = 6 s (paper unseeded: 102 at 23 s); final c_M 27.4 mmol/L (equilibrium 11.81)
+  final phi: MO 0.0039, M(OH)2 0.0000;  nucleation events 0
+  remaining MO sites touching M(OH)2: 0 %;  no longer at an interface: 16 %
+
+=== UNSEEDED: nucleation on the MO surfaces, walk ===
+  engine cpp, 28^3 sites, 2982 steps for 6.0 s (7.84 ms/step, 23 s), overdraft 0
+  initial phi(MO) = 0.0043
+  first nucleation at t = 0.403 s, c_M = 1.7 mmol/L (paper seeded: 2 s, 151; unseeded: 0.1 s, mean 9.2 / local 125)
+  c_M maximum 26.7 mmol/L at t = 6 s (paper unseeded: 102 at 23 s); final c_M 26.7 mmol/L (equilibrium 11.81)
+  final phi: MO 0.0039, M(OH)2 0.0000;  nucleation events 31
+  remaining MO sites touching M(OH)2: 59 %;  no longer at an interface: 16 %
+

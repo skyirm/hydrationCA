@@ -17,7 +17,7 @@ cdef extern from "core.hpp" namespace "hydratica":
         void setup(int, int, int, double, double, double, int, int, int, double, double)
         void add_species(double, double, double)
         void add_phase(double)
-        void add_reaction(int, int, double, int, int, int*, int*, int*, int*)
+        void add_reaction(int, int, double, int, int, int*, int*, int*, int*, double, double, int, double, double, int*, int)
         void finalize()
         void materialize()
         void update_flags()
@@ -26,7 +26,7 @@ cdef extern from "core.hpp" namespace "hydratica":
         double step(double)
         int ns, nspec, nphase, nrxn, n_liq
         double t, tau, tau_t, rho_max
-        long long nsteps, overdraft
+        long long nsteps, overdraft, nucleation_events
         vector[double] Ns, Np, Nfull, totals
         long long solid_total(int)
         long long n_interface(int)
@@ -52,19 +52,24 @@ cdef class Core:
     def add_phase(self, double nfull):
         self.e.add_phase(nfull)
 
-    def add_reaction(self, int kind, int phase, double k, rspec, rnu, pspec, pnu):
+    def add_reaction(self, int kind, int phase, double k, rspec, rnu, pspec, pnu,
+                     double K298=0.0, double dH_rx=0.0, int nuc_mode=0, double nuc_k0=0.0, double nuc_W=0.0,
+                     nucph=()):
         cdef int rs[8]
         cdef int rn[8]
         cdef int ps[8]
         cdef int pn[8]
-        cdef int i, nr = len(rspec), np_ = len(pspec)
+        cdef int nph[8]
+        cdef int i, nr = len(rspec), np_ = len(pspec), nn = len(nucph)
         for i in range(8):
-            rs[i] = rn[i] = ps[i] = pn[i] = 0
+            rs[i] = rn[i] = ps[i] = pn[i] = nph[i] = 0
         for i in range(nr):
             rs[i] = rspec[i]; rn[i] = rnu[i]
         for i in range(np_):
             ps[i] = pspec[i]; pn[i] = pnu[i]
-        self.e.add_reaction(kind, phase, k, nr, np_, rs, rn, ps, pn)
+        for i in range(nn):
+            nph[i] = nucph[i]
+        self.e.add_reaction(kind, phase, k, nr, np_, rs, rn, ps, pn, K298, dH_rx, nuc_mode, nuc_k0, nuc_W, nph, nn)
 
     def finalize(self):
         self.e.finalize()
@@ -144,6 +149,10 @@ cdef class Core:
     @property
     def overdraft(self):
         return self.e.overdraft
+
+    @property
+    def nucleation_events(self):
+        return self.e.nucleation_events
 
     @property
     def n_liq(self):
