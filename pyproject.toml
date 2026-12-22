@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68", "wheel", "Cython>=3.0", "numpy>=2.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hydratica-repro"
+version = "0.1.0"
+description = "Independent re-implementation of HydratiCA (Bullard 2007, 2010): a kinetic cellular-automaton model of cement hydration that tracks solid phases and pore solution together"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=2.0", "scipy>=1.10"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "Cython>=3.0"]
+
+[project.urls]
+Documentation = "docs/ARCHITECTURE.md"
+
+[tool.setuptools.packages.find]
+include = ["hydratica*"]
+
+[tool.setuptools.package-data]
+hydratica = ["cpp/*.hpp", "cpp/*.pyx", "README.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

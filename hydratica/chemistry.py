@@ -1,0 +1,140 @@
+"""Chemical definitions and thermochemistry helpers for the HydratiCA re-implementation.
+
+All quantities are SI:
+    concentration   mol m^-3            (1 mol/L = 1000 mol m^-3)
+    length          m
+    rate constants  HOMO: (mol m^-3)^(1-n) s^-1           n = reaction order
+                    DISS: mol m^-2 s^-1                   rate per unit area == k
+                    PREC: rate = k * prod(a_i^nu_i), a_i on the mol m^-3 scale
+    K               equilibrium constant with activities on the mol m^-3 scale
+                    (use from_molL_scale to convert a K tabulated on the mol/L scale)
+
+Conventions follow Bullard, Modelling Simul. Mater. Sci. Eng. 15 (2007) 711-738:
+  * equilibrium constants are never entered directly: the reverse rate constant is
+    obtained from k_rev(T) = k_fwd(T) / K(T), which makes detailed balance exact
+    for any temperature (Eqs. 36, 40-42).
+"""
+from dataclasses import dataclass, field
+from typing import Dict
+import math
+
+R = 8.314462618  # J mol^-1 K^-1
+
+HOMO, DISS, PREC = 0, 1, 2
+
+
+@dataclass
+class Solute:
+    name: str
+    charge: int = 0
+    D: float = 0.0            # tracer diffusivity, m^2 s^-1 (only used by random-walk transport)
+    kielland_a: float = 3.0   # ion-size parameter (Angstrom) for extended Debye-Hueckel
+
+
+@dataclass
+class Phase:
+    name: str
+    molar_volume: float       # m^3 mol^-1
+
+
+@dataclass
+class Reaction:
+    """kind HOMO: reactants (solutes) -> products (solutes), r = k * prod(a_react^nu)
+                 k in (mol m^-3)^(1-n) s^-1
+       kind DISS: 1 solid cell of `phase` -> products (solutes), r = k (per unit area)
+       kind PREC: reactants (solutes) -> 1 solid cell of `phase`, r = k * prod(a_react^nu)
+                 k in mol^(1-n) m^(3n-2) s^-1
+    Stoichiometries are per event: one event consumes nu cells of each solute reactant and
+    (dis)solves exactly ONE solid cell (a solid cell is xi*lam^3 mol of the phase)."""
+    kind: int
+    reactants: Dict[int, int] = field(default_factory=dict)   # solute index -> nu
+    products: Dict[int, int] = field(default_factory=dict)
+    phase: int = -1
+    k298: float = 0.0
+    dH_act: float = 0.0        # activation enthalpy of this direction, J/mol
+    T298: float = 298.15
+    name: str = ""
+
+    @property
+    def order(self) -> int:
+        return sum(self.reactants.values())
+
+    def k(self, T):
+        return arrhenius(self.k298, self.dH_act, T, self.T298)
+
+
+def arrhenius(k_ref, dH_act, T, T_ref=298.15):
+    """k(T) = k(T_ref) exp[-dH_act/R (1/T - 1/T_ref)]   (Eq. 40)."""
+    return k_ref * math.exp(-dH_act / R * (1.0 / T - 1.0 / T_ref))
+
+
+def vanthoff(K_ref, dH_rx, T, T_ref=298.15):
+    """K(T) = K(T_ref) exp[-dH_rx/R (1/T - 1/T_ref)]   (Eq. 42)."""
+    return K_ref * math.exp(-dH_rx / R * (1.0 / T - 1.0 / T_ref))
+
+
+def from_molL_scale(K_L, delta_nu):
+    """Convert an equilibrium constant tabulated with activities in mol/L to the mol/m^3 scale.
+    delta_nu = sum(nu_products) - sum(nu_reactants)."""
+    return K_L * 1000.0 ** delta_nu
+
+
+def reverse(r_fwd: Reaction, K298: float, dH_rx: float = 0.0, name: str = None) -> Reaction:
+    """Reverse reaction with k_rev(T) = k_fwd(T)/K(T) exactly.
+    Uses dH_act(rev) = dH_act(fwd) - dH_rx  (Eq. 41: dH_-* = dH_+* - dH_rx)."""
+    kind = PREC if r_fwd.kind == DISS else (DISS if r_fwd.kind == PREC else r_fwd.kind)
+    return Reaction(kind=kind, reactants=dict(r_fwd.products), products=dict(r_fwd.reactants),
+                    phase=r_fwd.phase, k298=r_fwd.k298 / K298, dH_act=r_fwd.dH_act - dH_rx,
+                    T298=r_fwd.T298, name=name or (r_fwd.name + "_rev"))
+
+
+def dissolution_precipitation(phase, products: Dict[int, int], k_diss298: float, dH_diss: float,
+                              K298: float, dH_rx: float, name: str = "phase"):
+    """A DISS/PREC pair sharing one solid phase, so that k_diss(T)/k_prec(T) == K(T)."""
+    diss = Reaction(DISS, {}, dict(products), phase, k_diss298, dH_diss, name=name + "_diss")
+    prec = reverse(diss, K298, dH_rx, name + "_prec")
+    return diss, prec
+
+
+def check_detailed_balance(r_fwd: Reaction, r_rev: Reaction, K298: float, dH_rx: float, T):
+    """Return (k_fwd/k_rev, van't Hoff K). They must agree for detailed balance."""
+    return r_fwd.k(T) / r_rev.k(T), vanthoff(K298, dH_rx, T)
+
+
+class Activity:
+    """Activity coefficient models, all returning gamma_i for concentrations in mol m^-3.
+       'ideal'  : gamma = 1
+       'davies' : Davies equation (valid to I ~ 0.5 mol/L)
+       'edh'    : extended Debye-Hueckel with Kielland ion-size parameters
+    """
+
+    def __init__(self, kind="ideal"):
+        if kind not in ("ideal", "davies", "edh"):
+            raise ValueError(kind)
+        self.kind = kind
+
+    @staticmethod
+    def _AB(T):
+        theta = T - 273.15
+        eps = 87.74 - 0.4008 * theta + 9.398e-4 * theta ** 2 - 1.41e-6 * theta ** 3
+        return 1.82e6 / (eps * T) ** 1.5, 50.3 / (eps * T) ** 0.5   # (mol/L)^-1/2, Angstrom^-1 (mol/L)^-1/2
+
+    def ionic_strength(self, c, z2):
+        """I in mol/L from concentrations c (mol m^-3) and squared charges."""
+        return 0.5 * sum(zi * ci for zi, ci in zip(z2, c)) / 1000.0
+
+    def gamma(self, c, z2, kielland_a, T):
+        if self.kind == "ideal":
+            return [1.0] * len(c)
+        A, B = self._AB(T)
+        I = self.ionic_strength(c, z2)
+        sI = math.sqrt(max(I, 0.0))
+        out = []
+        for zi, ai in zip(z2, kielland_a):
+            if zi == 0:
+                out.append(1.0)
+            elif self.kind == "davies":
+                out.append(10.0 ** (-A * zi * (sI / (1.0 + sI) - 0.3 * I)))
+            else:
+                out.append(10.0 ** (-A * zi * sI / (1.0 + B * ai * sI)))
+        return out

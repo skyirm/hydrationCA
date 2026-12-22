@@ -1,0 +1,154 @@
+# distutils: language = c++
+# cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True
+"""Cython wrapper around the C++ kernel (core.hpp).  Same semantics as numpy_engine."""
+import math
+
+import numpy as np
+
+cimport numpy as cnp
+from libcpp.vector cimport vector
+
+cnp.import_array()
+
+
+cdef extern from "core.hpp" namespace "hydratica":
+    cdef cppclass Engine:
+        Engine(unsigned long long seed) except +
+        void setup(int, int, int, double, double, double, int, int, int, double, double)
+        void add_species(double, double, double)
+        void add_phase(double)
+        void add_reaction(int, int, double, int, int, int*, int*, int*, int*)
+        void finalize()
+        void materialize()
+        void update_flags()
+        void update_totals()
+        double rho_mean(int)
+        double step(double)
+        int ns, nspec, nphase, nrxn, n_liq
+        double t, tau, tau_t, rho_max
+        long long nsteps, overdraft
+        vector[double] Ns, Np, Nfull, totals
+        long long solid_total(int)
+        long long n_interface(int)
+
+
+cdef class Core:
+    cdef Engine* e
+
+    def __cinit__(self, unsigned long long seed=0):
+        self.e = new Engine(seed)
+
+    def __dealloc__(self):
+        del self.e
+
+    # ---------------------------------------------------------------- definition
+    def setup(self, int nx, int ny, int nz, double lam, double xi, double T,
+              int transport, int mix_style, int act_model, double p_max, double tau_max=math.inf):
+        self.e.setup(nx, ny, nz, lam, xi, T, transport, mix_style, act_model, p_max, tau_max)
+
+    def add_species(self, double D, double z2, double ka):
+        self.e.add_species(D, z2, ka)
+
+    def add_phase(self, double nfull):
+        self.e.add_phase(nfull)
+
+    def add_reaction(self, int kind, int phase, double k, rspec, rnu, pspec, pnu):
+        cdef int rs[8]
+        cdef int rn[8]
+        cdef int ps[8]
+        cdef int pn[8]
+        cdef int i, nr = len(rspec), np_ = len(pspec)
+        for i in range(8):
+            rs[i] = rn[i] = ps[i] = pn[i] = 0
+        for i in range(nr):
+            rs[i] = rspec[i]; rn[i] = rnu[i]
+        for i in range(np_):
+            ps[i] = pspec[i]; pn[i] = pnu[i]
+        self.e.add_reaction(kind, phase, k, nr, np_, rs, rn, ps, pn)
+
+    def finalize(self):
+        self.e.finalize()
+
+    # ---------------------------------------------------------------- state transfer
+    def get_Ns(self):
+        self.e.materialize()                     # per-site arrays are stale in uniform mode
+        arr = np.empty((self.e.nspec, self.e.ns), dtype=np.float64)
+        cdef double[:, ::1] v = arr
+        cdef int s, x
+        for s in range(self.e.nspec):
+            for x in range(self.e.ns):
+                v[s, x] = self.e.Ns[<Py_ssize_t>s * self.e.ns + x]
+        return arr
+
+    def set_Ns(self, const double[:, ::1] a):
+        cdef int s, x
+        for s in range(self.e.nspec):
+            for x in range(self.e.ns):
+                self.e.Ns[<Py_ssize_t>s * self.e.ns + x] = a[s, x]
+        self.e.update_flags()
+        self.e.update_totals()
+
+    def get_Np(self):
+        arr = np.empty((self.e.nphase, self.e.ns), dtype=np.float64)
+        cdef double[:, ::1] v = arr
+        cdef int p, x
+        for p in range(self.e.nphase):
+            for x in range(self.e.ns):
+                v[p, x] = self.e.Np[<Py_ssize_t>p * self.e.ns + x]
+        return arr
+
+    def set_Np(self, const double[:, ::1] a):
+        cdef int p, x
+        for p in range(self.e.nphase):
+            for x in range(self.e.ns):
+                self.e.Np[<Py_ssize_t>p * self.e.ns + x] = a[p, x]
+        self.e.update_flags()
+
+    def get_totals(self):
+        return np.array([self.e.totals[i] for i in range(self.e.nspec)], dtype=np.float64)
+
+    # ---------------------------------------------------------------- run
+    def step(self, double t_end):
+        return self.e.step(t_end)
+
+    def rho_mean(self, int j):
+        """Propensity of reaction j from the mean concentrations (uniform mode)."""
+        return self.e.rho_mean(j)
+
+    def solid_total(self, int p):
+        return self.e.solid_total(p)
+
+    def n_interface(self, int p):
+        return self.e.n_interface(p)
+
+    @property
+    def t(self):
+        return self.e.t
+
+    @property
+    def tau(self):
+        return self.e.tau
+
+    @property
+    def tau_t(self):
+        return self.e.tau_t
+
+    @property
+    def rho_max(self):
+        return self.e.rho_max
+
+    @property
+    def nsteps(self):
+        return self.e.nsteps
+
+    @property
+    def overdraft(self):
+        return self.e.overdraft
+
+    @property
+    def n_liq(self):
+        return self.e.n_liq
+
+    @property
+    def ns(self):
+        return self.e.ns

@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# build products of the C++/Cython kernel (platform specific: rebuild on the target machine)
+hydratica/cpp/*.pyd
+hydratica/cpp/*.cpp
+libwinpthread-1.dll
+
+# editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

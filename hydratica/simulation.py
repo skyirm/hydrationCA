@@ -1,0 +1,172 @@
+"""Engine-agnostic façade.
+
+    sim = Simulation(lam, nx, ny, nz, solutes, phases, reactions, xi, T=..., transport="mix",
+                     mix_style="multinomial", p_max=1.0, activity="ideal", seed=0, engine="auto")
+    sim.set_solids(0, mask)         # mask: bool array of shape (nx, ny, nz)
+    sim.set_concentration(0, c)     # mol m^-3, uniform over the liquid sites
+    hist = sim.run(t_end, sample_every=1)
+
+engine="auto" uses the C++/Cython kernel when it has been built (python -m hydratica.cpp.build),
+otherwise the NumPy reference engine.  Both implement the same step, so results must agree
+up to the random streams.
+"""
+import math
+
+import numpy as np
+
+from .numpy_engine import NumPyEngine
+
+try:
+    from .cpp.hydratica_core import Core as _Core
+    HAS_CPP = True
+    CPP_ERROR = None
+except Exception as _e:  # pragma: no cover
+    _Core, HAS_CPP, CPP_ERROR = None, False, _e
+
+_ACT = {"ideal": 0, "davies": 1, "edh": 2}
+
+
+def _split(r):
+    rs = list(r.reactants.keys())
+    rn = list(r.reactants.values())
+    ps = list(r.products.keys())
+    pn = list(r.products.values())
+    return rs, rn, ps, pn
+
+
+class Simulation:
+    def __init__(self, lam, nx, ny, nz, solutes, phases, reactions, xi, T=298.15,
+                 transport="mix", mix_style="multinomial", p_max=1.0, activity="ideal",
+                 seed=0, engine="auto", tau_max=math.inf):
+        if engine == "auto":
+            engine = "cpp" if HAS_CPP else "numpy"
+        if engine == "cpp" and not HAS_CPP:
+            raise RuntimeError(f"C++ kernel not available: {CPP_ERROR!r}. Run: python -m hydratica.cpp.build")
+        self.backend = engine
+        self.lam, self.nx, self.ny, self.nz = float(lam), nx, ny, nz
+        self.ns, self.nspec, self.nphase = nx * ny * nz, len(solutes), len(phases)
+        self.xi = float(xi)
+        self.Nfull = np.array([max(1, int(round(1.0 / (xi * p.molar_volume)))) for p in phases], dtype=np.int64)
+        if engine == "numpy":
+            self.core = None
+            self._np = NumPyEngine(lam, nx, ny, nz, solutes, phases, reactions, xi, T, transport, mix_style,
+                                   p_max, activity, seed, tau_max)
+        else:
+            self._np = None
+            self.core = _Core(seed)
+            self.core.setup(nx, ny, nz, float(lam), float(xi), float(T), 0 if transport == "mix" else 1,
+                            0 if mix_style == "multinomial" else 1, _ACT[activity], float(p_max), float(tau_max))
+            for s in solutes:
+                self.core.add_species(float(s.D), float(s.charge ** 2), float(s.kielland_a))
+            for p in phases:
+                self.core.add_phase(float(max(1, int(round(1.0 / (xi * p.molar_volume))))))
+            for r in reactions:
+                rs, rn, ps, pn = _split(r)
+                self.core.add_reaction(int(r.kind), int(r.phase), float(r.k(T)), rs, rn, ps, pn)
+            self.core.finalize()
+
+    # ------------------------------------------------------------------ state
+    @property
+    def Ns(self):
+        return self._np.Ns if self.core is None else self.core.get_Ns()
+
+    @Ns.setter
+    def Ns(self, a):
+        if self.core is None:
+            self._np.Ns = np.array(a, dtype=float)
+        else:
+            self.core.set_Ns(np.ascontiguousarray(a, dtype=float))
+
+    @property
+    def Np(self):
+        return self._np.Np if self.core is None else self.core.get_Np()
+
+    @Np.setter
+    def Np(self, a):
+        if self.core is None:
+            self._np.Np = np.array(a, dtype=float)
+            self._np._flags()
+        else:
+            self.core.set_Np(np.ascontiguousarray(a, dtype=float))
+
+    def is_full(self):
+        Np = self.Np
+        return sum(Np[p] / self.Nfull[p] for p in range(self.nphase)) >= 1.0 - 1e-9
+
+    @property
+    def n_liq(self):
+        return self._np.n_liq if self.core is None else self.core.n_liq
+
+    @property
+    def t(self):
+        return self._np.t if self.core is None else self.core.t
+
+    @property
+    def nsteps(self):
+        return self._np.nsteps if self.core is None else self.core.nsteps
+
+    @property
+    def overdraft(self):
+        return self._np.overdraft if self.core is None else self.core.overdraft
+
+    def set_solids(self, phase, mask):
+        Np = np.zeros((self.nphase, self.ns))
+        Np[phase, np.asarray(mask, dtype=bool).ravel()] = self.Nfull[phase]
+        self.Np = Np
+        if self.core is not None:   # make n_liq / interface consistent before the first step
+            Ns = self.core.get_Ns()
+            full = self.is_full()
+            Ns[:, full] = 0.0
+            self.core.set_Ns(Ns)
+
+    def set_concentration(self, s, c):
+        if self.core is None:
+            self._np.set_concentration(s, c)
+            return
+        Ns = self.core.get_Ns()
+        full = self.is_full()
+        Ns[s] = 0.0
+        Ns[s, ~full] = c / self.xi
+        self.core.set_Ns(Ns)
+
+    def concentration(self, s=None):
+        """Mean concentration (mol m^-3) over the liquid sites."""
+        tot = self.Ns.sum(axis=1)
+        c = tot * self.xi / max(self.n_liq, 1)
+        return c if s is None else c[s]
+
+    def n_interface(self, phase=0):
+        if self.core is not None and self.core.nsteps > 0:
+            return self.core.n_interface(phase)
+        Np = self.Np[phase]
+        idx = np.arange(self.ns).reshape(self.nx, self.ny, self.nz)
+        nbr = np.stack([np.roll(idx, sh, ax).ravel() for ax in range(3) for sh in (1, -1)])
+        return int(((Np > 0) & (Np[nbr] == 0).any(axis=0)).sum())
+
+    # ------------------------------------------------------------------ run
+    def run(self, t_end, sample_every=1, max_steps=None):
+        """Advance to t_end; returns dict(t, totals[nsamp, nspec], solid[nsamp, nphase], n_iface, tau)."""
+        T, TOT, SOL, NIF, TAU = [], [], [], [], []
+
+        def rec():
+            T.append(self.t)
+            TOT.append(self.Ns.sum(axis=1).copy() if self.core is None else self.core.get_totals())
+            SOL.append(self.Np.sum(axis=1).copy() if self.core is None
+                        else [self.core.solid_total(p) for p in range(self.nphase)])
+            NIF.append([self.n_interface(p) for p in range(self.nphase)])
+            TAU.append(self._np.tau if self.core is None else self.core.tau)
+
+        rec()
+        while self.t < t_end - 1e-15:
+            if max_steps is not None and self.nsteps >= max_steps:
+                break
+            if (self._np.step(t_end) if self.core is None else self.core.step(t_end)) == 0.0:
+                break
+            if self.nsteps % sample_every == 0:
+                rec()
+        if T[-1] != self.t:
+            rec()
+        return {"t": np.asarray(T), "totals": np.asarray(TOT, dtype=float).reshape(len(T), self.nspec),
+                "solid": np.asarray(SOL, dtype=float).reshape(len(T), self.nphase),
+                "n_iface": np.asarray(NIF, dtype=np.int64).reshape(len(T), self.nphase),
+                "tau": np.asarray(TAU, dtype=float)}

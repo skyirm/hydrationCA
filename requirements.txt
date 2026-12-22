@@ -1,0 +1,8 @@
+# runtime
+numpy>=2.0
+scipy>=1.10
+# building the C++/Cython kernel (optional; without it the NumPy engine is used)
+Cython>=3.0
+setuptools>=68
+# development
+pytest>=7

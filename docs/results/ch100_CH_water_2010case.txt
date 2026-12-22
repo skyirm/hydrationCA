@@ -1,0 +1,17 @@
+engine: auto
+
+geometry: 100^3 lattice, lambda = 1 um, spheres d = 4.2 voxels, target phi = 0.237
+thermodynamic reference (EDH + Kielland), per temperature:
+  T = 293.15 K: free Ca 16.30, OH 37.41, CaOH+ 4.82 mmol/L -> total Ca 21.12 mmol/L   gamma(Ca2+, OH-, CaOH+) = (0.476, 0.808, 0.808)
+  T = 298.15 K: free Ca 15.68, OH 35.82, CaOH+ 4.46 mmol/L -> total Ca 20.14 mmol/L   gamma(Ca2+, OH-, CaOH+) = (0.479, 0.809, 0.809)
+  T = 303.15 K: free Ca 15.11, OH 34.35, CaOH+ 4.14 mmol/L -> total Ca 19.25 mmol/L   gamma(Ca2+, OH-, CaOH+) = (0.481, 0.811, 0.811)
+
+running: xi = 0.5 mol/cell, complete mixing (mean), t_end = 120 s
+
+  T (K)    phi  S/V model  S/V voxel S/V smooth  rate sim  rate tgt    diff  tot.Ca sim  tot.Ca ref    diff   steps  ms/step
+ 293.15  0.237      0.192      0.488      0.339      4.85      4.83    0.3%       21.14       21.12    0.1%    6001    26.80
+ 298.15  0.237      0.192      0.488      0.339      7.20      7.19    0.2%       20.16       20.14    0.1%    6001    26.65
+ 303.15  0.237      0.192      0.488      0.339     10.56     10.51    0.5%       19.25       19.25    0.0%    6001    26.99
+
+(S/V in um^-1; rates in umol m^-2 s^-1 per MODEL interface area, i.e. n_interface*lambda^2;
+ concentrations in mmol/L of pore solution)
