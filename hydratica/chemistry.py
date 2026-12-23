@@ -38,14 +38,31 @@ class Phase:
     packing: float = 1.0      # solid fraction a site may reach by precipitation of this phase (1: the
                               # site fills up; < 1: a porous product such as a C-S-H gel -- the excess
                               # grows outward, so a product layer never closes the pore space)
+    permeable: bool = False   # ions can cross this solid (HydratiCA transport factor > 0).  A site that
+                              # is completely filled with permeable phases counts as pore space for the
+                              # interface rule of the OTHER phases: a layer of it never passivates the
+                              # solid it covers (Bullard 2015: "the product layer remains permeable")
+
+
+@dataclass
+class Affinity:
+    """Dissolution rate law of Bullard, Scherer & Thomas 2015 (CCR 74:26), Eq. (2):
+
+        dN/dt = -k A_eff [ 1 - exp( -((ln K - ln Q)/s)^r ) ]
+
+    Q is the activity product of the dissolution reaction, K its APPARENT equilibrium constant (the
+    rate vanishes at Q = K; Reaction.K298 on the mol m^-3 scale, van't Hoff in T).  s and r are
+    dimensionless; r, s -> 1 gives the elementary law k (1 - Q/K)."""
+    s: float
+    r: float
 
 
 @dataclass
 class Nucleation:
-    """Nucleation of the solid product of a PREC reaction (Bullard 2007, Eqs. 11-19).
+    """Nucleation of the solid product of a PREC reaction.
 
-    A precipitation event needs a template (solid already present at the site).  Where there
-    is none, a stable nucleus must form first.  Per site and unit tau:
+    Bullard 2007, Eqs. 11-19 (default, k0 > 0).  A precipitation event needs a template (solid already
+    present at the site).  Where there is none, a stable nucleus must form first.  Per site and unit tau:
         p_nuc = k_nuc xi^(n-1) prod_i (N_i)_nu_i                        (18)
         k_nuc = k0 exp[ -W_tilde / (T^3 (ln K)^2) ]                     (19)
         K = prod_i a_i^nu_i / K_eq  (saturation index; no nucleation for K <= 1)   (13)
@@ -53,13 +70,21 @@ class Nucleation:
     the homogeneous rate law.  NOTE the paper quotes k0 = 2e11 "s^-1", which is not
     dimensionally consistent with (18); see docs/PROGRESS.md (Example 7 cannot be
     reproduced quantitatively from the paper).
+
+    Classical nucleation theory as used by Bullard 2015 (CCR 74:26), Eqs. (9)-(12) (i0 > 0):
+        rho_nuc = i0 lam^n exp[ -q / (T^3 (ln beta)^2) ],   n = 3 (homo) or 2 (hetero, per unit
+    area of substrate), beta = saturation index of the nucleating phase; i0 = I_B^0 = D/Omega^(4/3)
+    in m^-n s^-1, q in K^3 (tabulated; it embodies the interfacial energy and the contact angle).
+    The mass-action prefactor of (18) is then not used.
     """
-    k0: float
-    W_tilde: float
+    k0: float = 0.0
+    W_tilde: float = 0.0
     mode: str = "hetero"      # "homo": any liquid site; "hetero": liquid sites adjacent to `phases`
     phases: tuple = ()        # solid phases whose surfaces catalyse nucleation; empty = any other phase
     p_nuc: float = 0.0        # bound on rho_nuc * tau for this channel (0: the engine default): the
                               # fraction of the eligible sites that may nucleate in one step
+    i0: float = 0.0           # > 0: classical nucleation theory (Bullard 2015), see above
+    q: float = 0.0
 
 
 @dataclass
@@ -90,6 +115,15 @@ class Reaction:
                                 # "inversely proportional to the volume fraction of metastable C-S-H(m)"
                                 # without giving the function; this is our form.
     layer_phase: int = -1        # phase whose fraction slows the dissolution; default: first solid product
+    affinity: Affinity = None    # DISS: rate law of Bullard 2015, Eq. (2) (see Affinity); Q >= K -> rate 0,
+                                # so the reaction has no precipitation partner.  Uniform mode integrates it
+                                # as the source of the precipitation channels that consume its products.
+    blocking: Dict[int, tuple] = field(default_factory=dict)
+                                # DISS: opacity model of Bullard 2015, Eq. (8): {phase q: (eta, phi_max)},
+                                # A_eff/A = 1 - sum_q eta min(1, (phi_q/phi_max)^(2/3)), phi_q = volume
+                                # fraction of the lattice site occupied by q.  (Several phases: our sum.)
+    instant: bool = False        # HOMO of the form A + B <-> C kept at equilibrium at all times (the limit
+                                # k -> infinity of a fast aqueous reaction); uniform mode only
 
     @property
     def order(self) -> int:
@@ -153,6 +187,30 @@ def dissolution_precipitation(phase, products: Dict[int, int], k_diss298: float,
     prec = reverse(diss, K298, dH_rx, name + "_prec")
     prec.nuc = nucleation
     return diss, prec
+
+
+def affinity_dissolution(phase, products: Dict[int, int], k298: float, lnK: float, s: float, r: float,
+                         dH_rx: float = 0.0, dH_act: float = 0.0, blocking=None, name: str = "diss") -> Reaction:
+    """Dissolution by the affinity law of Bullard 2015, Eq. (2) (see Affinity).  k298: rate at infinite
+    dilution, mol m^-2 s^-1; lnK: natural logarithm of the APPARENT equilibrium constant with
+    activities in mol/L; Q = prod a_i^nu_i over `products` (water is not counted: a(H2O) = 1)."""
+    return Reaction(DISS, {}, dict(products), phase, k298, dH_act, name=name,
+                    K298=math.exp(lnK) * 1000.0 ** sum(products.values()), dH_rx=dH_rx,
+                    affinity=Affinity(s, r), blocking=dict(blocking or {}))
+
+
+def cnt_nucleation(i0: float, q: float, mode: str = "hetero", phases: tuple = (), p_nuc: float = 0.0) -> Nucleation:
+    """Classical nucleation theory in the form of Bullard 2015, Eqs. (9)-(12) (see Nucleation)."""
+    return Nucleation(i0=i0, q=q, mode=mode, phases=tuple(phases), p_nuc=p_nuc)
+
+
+def aqueous_equilibrium(reactants: Dict[int, int], products: Dict[int, int], lnK: float, dH_rx: float = 0.0,
+                        name: str = "aq") -> Reaction:
+    """Aqueous reaction A + B <-> C (water not counted) imposed at equilibrium: lnK of the reaction as
+    written (forward: reactants -> products), activities in mol/L.  Uniform mode only."""
+    return Reaction(HOMO, dict(reactants), dict(products), k298=0.0, name=name,
+                    K298=math.exp(lnK) * 1000.0 ** (sum(products.values()) - sum(reactants.values())),
+                    dH_rx=dH_rx, instant=True)
 
 
 def check_detailed_balance(r_fwd: Reaction, r_rev: Reaction, K298: float, dH_rx: float, T):

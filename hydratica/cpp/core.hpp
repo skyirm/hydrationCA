@@ -8,6 +8,7 @@
 #include <random>
 #include <algorithm>
 #include <limits>
+#include <stdexcept>
 
 namespace hydratica {
 
@@ -30,6 +31,14 @@ struct Rxn {
   double spn[8] = {0, 0, 0, 0, 0, 0, 0, 0};        // cells per event (fractional)
   double dmod = 0.0;           // DISS: rho *= dmod / (dmod + phi of the layer phase around the site)
   int lphase = -1;              // layer phase; -1: the first solid product
+  int aff = 0;                  // DISS: affinity rate law (Bullard 2015, Eq. 2): factor 1 - exp(-((lnK - lnQ)/s_aff)^r_exp)
+  double s_aff = 0.0, r_exp = 0.0;
+  int nblk = 0;                 // DISS: opacity model (Bullard 2015, Eq. 8): phases blk_ph, each with (eta, phi_max)
+  int blk_ph[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  double blk_eta[8] = {0, 0, 0, 0, 0, 0, 0, 0}, blk_pmax[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  double nuc_i0 = 0.0, nuc_q = 0.0;   // nucleation by classical nucleation theory (Bullard 2015, Eqs. 9-12):
+                                      // rho_nuc = i0 lam^n exp(-q / (T^3 ln^2 beta)), n = 3 (homo) | 2 (hetero)
+  int instant = 0;              // HOMO kept at equilibrium (uniform mode only)
 };
 
 inline double falling(double N, int nu) {
@@ -51,9 +60,11 @@ class Engine {
   long long nsteps = 0, overdraft = 0;
   int n_liq = 0;
 
-  std::vector<double> Ns, Np, Nfull, Npack, D, z2, ka, gamma, totals, cmean, gprod;
+  std::vector<double> Ns, Np, Nfull, Npack, D, z2, ka, gamma, totals, cmean, gprod, perm;   // perm: 1 = permeable phase
+  struct Inst { int a, b, c; double K; };            // A + B <-> C kept at equilibrium, K = a_C / (a_A a_B)
+  std::vector<Inst> inst;
   std::vector<Rxn> rxns;
-  std::vector<uint8_t> iface, isfull;
+  std::vector<uint8_t> iface, isfull, openv;   // openv: pore space, or filled with permeable phases only
   std::vector<long long> n_if;   // interface sites per phase (updated in update_flags)
   std::vector<int32_t> nbt;
   std::vector<double> buf;
@@ -80,21 +91,29 @@ class Engine {
     mix_style = mix_style_; act_model = act_model_; p_max = p_max_; tau_max = tau_max_; p_nuc = p_nuc_;
   }
   void add_species(double d, double z, double a) { D.push_back(d); z2.push_back(z); ka.push_back(a); }
-  void add_phase(double nfull, double pack = 1.0) { Nfull.push_back(nfull); Npack.push_back(pack); }
+  void add_phase(double nfull, double pack = 1.0, int permeable = 0) {
+    Nfull.push_back(nfull); Npack.push_back(pack); perm.push_back(permeable ? 1.0 : 0.0);
+  }
   void add_reaction(int kind, int phase, double k, int nr, int np, const int* rspec, const int* rnu,
                     const int* pspec, const int* pnu, double K298, double dH_rx, int nuc_mode, double nuc_k0,
                     double nuc_W, const int* nucph, int n_nucph, const int* sp, const double* spn, int nsp,
-                    double dmod, int lphase, double nuc_pn) {
+                    double dmod, int lphase, double nuc_pn, int aff, double s_aff, double r_exp,
+                    const int* blk_ph, const double* blk_eta, const double* blk_pmax, int nblk,
+                    double nuc_i0, double nuc_q, int instant) {
     Rxn r;
     r.kind = kind; r.phase = phase; r.k = k; r.nr = nr; r.np = np;
     r.K298 = K298; r.dH_rx = dH_rx; r.nuc_mode = nuc_mode; r.nuc_k0 = nuc_k0; r.nuc_W = nuc_W; r.nuc_pn = nuc_pn;
     r.n_nucph = n_nucph < 8 ? n_nucph : 8;
     r.nsp = nsp < 8 ? nsp : 8; r.dmod = dmod; r.lphase = lphase;
+    r.aff = aff; r.s_aff = s_aff; r.r_exp = r_exp; r.nblk = nblk < 8 ? nblk : 8;
+    r.nuc_i0 = nuc_i0; r.nuc_q = nuc_q; r.instant = instant;
     for (int i = 0; i < 8; ++i) {
       r.rspec[i] = i < nr ? rspec[i] : 0; r.rnu[i] = i < nr ? rnu[i] : 0;
       r.pspec[i] = i < np ? pspec[i] : 0; r.pnu[i] = i < np ? pnu[i] : 0;
       r.nucph[i] = i < r.n_nucph ? nucph[i] : 0;
       r.sp[i] = i < r.nsp ? sp[i] : 0; r.spn[i] = i < r.nsp ? spn[i] : 0.0;
+      r.blk_ph[i] = i < r.nblk ? blk_ph[i] : 0;
+      r.blk_eta[i] = i < r.nblk ? blk_eta[i] : 0.0; r.blk_pmax[i] = i < r.nblk ? blk_pmax[i] : 0.0;
     }
     rxns.push_back(r);
   }
@@ -105,7 +124,7 @@ class Engine {
     Np.assign((size_t)nphase * ns, 0.0);
     gamma.assign(nspec, 1.0); totals.assign(nspec, 0.0); cmean.assign(nspec, 0.0);
     gprod.assign(nrxn, 1.0);
-    iface.assign((size_t)nphase * ns, 0); isfull.assign(ns, 0); buf.assign(ns, 0.0); n_if.assign(nphase, 0);
+    iface.assign((size_t)nphase * ns, 0); isfull.assign(ns, 0); openv.assign(ns, 0); buf.assign(ns, 0.0); n_if.assign(nphase, 0);
     nbt.assign((size_t)6 * ns, 0);
     for (int i = 0; i < nx; ++i)
       for (int j = 0; j < ny; ++j)
@@ -146,6 +165,28 @@ class Engine {
         if (same) { diss_of[jp] = jd; paired[jd] = 1; break; }
       }
     }
+    // Aqueous reactions kept at equilibrium (uniform mode): each as an association A + B <-> C with
+    // K = a_C / (a_A a_B) on the mol m^-3 scale at T (see equilibrate)
+    inst.clear();
+    for (int j = 0; j < nrxn; ++j) {
+      const Rxn& r = rxns[j];
+      if (r.kind != HOMO || !r.instant) continue;
+      const bool one_two = r.nr == 2 && r.np == 1 && r.rnu[0] == 1 && r.rnu[1] == 1;
+      const bool two_one = r.nr == 1 && r.np == 2 && r.pnu[0] == 1 && r.pnu[1] == 1;
+      if (!(one_two || two_one)) throw std::invalid_argument("an instant reaction must have the form A + B <-> C");
+      if (!uniform_state()) throw std::invalid_argument("instant aqueous reactions are supported in uniform mode only");
+      Inst e;
+      if (one_two) { e.a = r.rspec[0]; e.b = r.rspec[1]; e.c = r.pspec[0]; e.K = r.Keq_T; }
+      else { e.a = r.pspec[0]; e.b = r.pspec[1]; e.c = r.rspec[0]; e.K = r.Keq_T > 0.0 ? 1.0 / r.Keq_T : 0.0; }
+      inst.push_back(e);
+    }
+    for (int j = 0; j < nrxn; ++j) {
+      const Rxn& r = rxns[j];
+      if (r.aff || r.nblk) {
+        if (r.kind != DISS) throw std::invalid_argument("affinity / blocking apply to DISS reactions");
+        if (r.aff && !(r.K298 > 0.0)) throw std::invalid_argument("an affinity law needs the apparent K");
+      }
+    }
   }
 
   // ---------------------------------------------------------------- helpers
@@ -176,7 +217,15 @@ class Engine {
       double f = 0.0;
       for (int p = 0; p < nphase; ++p) f += Np[(size_t)p * ns + x] / Nfull[p];
       isfull[x] = f >= 1.0 - 1e-9;
+      openv[x] = isfull[x] ? 0 : 1;
       if (!isfull[x]) ++n_liq;
+    }
+    if (!perm.empty()) {                      // a site filled with PERMEABLE phases only is pore space
+      for (int x = 0; x < ns; ++x) {          // for the interface rule: ions cross it (HydratiCA
+        double f = 0.0;                       // transport factor > 0), so a layer of it never
+        for (int p = 0; p < nphase; ++p) f += perm[p] * Np[(size_t)p * ns + x] / Nfull[p];   // passivates
+        if (f >= 1.0 - 1e-9) openv[x] = 1;
+      }
     }
     // Interface of phase p (Bullard 2007: solid with pore space next to it), shared by DISS and
     // PREC so that the two directions always have equal areas and the equilibrium satisfies K
@@ -185,7 +234,10 @@ class Engine {
     // that holds no p -- the second clause alone is the paper's rule: a dense product layer that
     // fills every neighbouring site passivates the solid it covers, and a layer of nuclei that
     // occupies every pore site could never grow; the first clause removes the latter, and a porous
-    // product (packing < 1) never closes the pore space, so it never passivates.
+    // product (packing < 1) never closes the pore space, so it never passivates.  A PERMEABLE phase
+    // (perm[p] > 0) is crossed by ions: a site filled with permeable phases only counts as pore
+    // space, so a layer of it never passivates the solid it covers either (Bullard 2015: the layer
+    // stays permeable; its effect on the rate is the opacity model, Rxn::nblk).
     for (int p = 0; p < nphase; ++p) {
       const double* Npp = &Np[(size_t)p * ns];
       uint8_t* ifc = &iface[(size_t)p * ns];
@@ -197,7 +249,7 @@ class Engine {
           bool pore_next = false, empty_next = false;
           for (int d = 0; d < 6 && !empty_next; ++d) {
             int y = nb(x, d);
-            if (!isfull[y]) { pore_next = true; if (Npp[y] == 0.0) empty_next = true; }
+            if (openv[y]) { pore_next = true; if (Npp[y] == 0.0) empty_next = true; }
           }
           if (empty_next || (pore_next && !isfull[x] && Npp[x] < cap)) f = 1;
         }
@@ -242,6 +294,68 @@ class Engine {
       gprod[j] = g;
     }
   }
+
+  // Uniform mode: the aqueous reactions flagged `instant` are imposed on the solute totals (same
+  // algorithm as numpy_engine._equilibrate).  Each A + B <-> C is solved exactly -- a quadratic in
+  // the bound amount x = N_C with the other reactions frozen -- and the reactions are swept
+  // (Gauss-Seidel) until nothing moves; each binds at most a fraction of a component.
+  void equilibrate() {
+    if (inst.empty()) return;
+    for (int it = 0; it < 500; ++it) {
+      double change = 0.0;
+      for (const Inst& e : inst) {
+        const double AT = totals[e.a] + totals[e.c], BT = totals[e.b] + totals[e.c];   // component totals
+        const double nl = n_liq > 0 ? (double)n_liq : 1.0;                             // mass action on the means
+        const double k = e.K * gamma[e.a] * gamma[e.b] * xi / (gamma[e.c] * nl);       // x = k (AT - x)(BT - x)
+        double x = 0.0;
+        if (k > 0.0 && AT > 0.0 && BT > 0.0) {
+          const double w = 1.0 + k * (AT + BT);
+          x = 2.0 * k * AT * BT / (w + std::sqrt(std::max(w * w - 4.0 * k * k * AT * BT, 0.0)));
+        }
+        change = std::max(change, std::abs(x - totals[e.c]));
+        totals[e.a] = AT - x; totals[e.b] = BT - x; totals[e.c] = x;
+      }
+      double sum = 0.0;
+      for (double v : totals) sum += std::abs(v);
+      if (change <= 1e-13 * std::max(1.0, sum)) break;
+    }
+  }
+  void speciate() {                               // activities consistent with the aqueous equilibria
+    if (inst.empty()) { update_gamma(); return; }
+    for (int it = 0; it < 4; ++it) { update_gamma(); equilibrate(); }
+    update_gamma();
+  }
+
+  // Affinity rate law of a dissolution channel (Bullard 2015, Eq. 2) at site x: 1 - exp(-u^r),
+  // u = (lnK - lnQ)/s, from the activities at the site (mean concentrations in uniform mode); a
+  // missing product makes lnQ = -inf and the factor 1; Q >= K gives 0.
+  inline double conc(int s, int x) const {
+    return uniform_state() ? (n_liq > 0 ? totals[s] / n_liq : 0.0) : Ns[(size_t)s * ns + x];
+  }
+  inline double aff_factor(const Rxn& r, int x) const {
+    double lnQ = 0.0;
+    for (int i = 0; i < r.np; ++i) lnQ += r.pnu[i] * std::log(gamma[r.pspec[i]] * xi * conc(r.pspec[i], x));
+    const double u = (std::log(r.Keq_T) - lnQ) / r.s_aff;
+    return u > 0.0 ? 1.0 - std::exp(-std::pow(std::min(u, 50.0), r.r_exp)) : 0.0;
+  }
+  // Opacity model (Bullard 2015, Eq. 8) at site x: A_eff/A = 1 - sum_q eta min(1, (phi_q/phi_max)^(2/3))
+  inline double block_factor(const Rxn& r, int x) const {
+    double B = 1.0;
+    for (int k = 0; k < r.nblk; ++k) {
+      const int q = r.blk_ph[k];
+      const double f = std::min(Np[(size_t)q * ns + x] / Nfull[q] / r.blk_pmax[k], 1.0);
+      B -= r.blk_eta[k] * std::pow(f, 2.0 / 3.0);
+    }
+    return std::max(B, 0.0);
+  }
+  inline double diss_factor(const Rxn& r, int x) const {     // site factor on a dissolution propensity
+    double f = r.aff ? aff_factor(r, x) : 1.0;
+    if (r.nblk) f *= block_factor(r, x);
+    return f;
+  }
+  inline bool site_dependent(const Rxn& r) const { return r.dmod > 0.0 || r.aff || r.nblk; }
+  double diss_factor_site(int j, int x) const { return diss_factor(rxns[j], x); }   // test accessors
+  double nuc_rate_mean(int j) const { return rho_nuc_mean(rxns[j]); }
 
   // ---------------------------------------------------------------- transport
   void layout() {  // complete mixing with per-site cell counts
@@ -336,6 +450,8 @@ class Engine {
 
   // ---------------------------------------------------------------- nucleation (Eqs. 13, 18, 19)
   std::vector<int32_t> n_idx;
+  std::vector<int> ap_perm;                           // growth apportioning (apply_uniform)
+  std::vector<char> ap_plus;
   long long nucleation_events = 0;
 
   void nuc_sites(const Rxn& r) {
@@ -360,9 +476,13 @@ class Engine {
       n_idx.push_back(x);
     }
   }
-  inline double k_nuc(const Rxn& r, double lnK) const {
-    if (!(lnK > 0.0)) return 0.0;                                        // K <= 1: no nucleation
-    return r.nuc_k0 * (r.nuc_W > 0.0 ? std::exp(-r.nuc_W / (T * T * T * lnK * lnK)) : 1.0);
+  inline double k_nuc(const Rxn& r, double lnK) const {                // rate factor at saturation index e^lnK
+    if (!(lnK > 0.0)) return 0.0;                                       // K <= 1: no nucleation
+    const double barrier = r.nuc_i0 > 0.0 ? r.nuc_q : r.nuc_W;
+    const double fac = barrier > 0.0 ? std::exp(-barrier / (T * T * T * lnK * lnK)) : 1.0;
+    if (r.nuc_i0 > 0.0)                 // classical nucleation theory (Bullard 2015, Eqs. 9-12): i0 lam^n
+      return r.nuc_i0 * std::pow(lam, r.nuc_mode == 1 ? 3.0 : 2.0) * fac;
+    return r.nuc_k0 * fac;
   }
   inline double rho_nuc_site(const Rxn& r, int x, const std::vector<double>& N) const {
     if (!(r.Keq_T > 0.0)) return 0.0;
@@ -376,7 +496,7 @@ class Engine {
       lnK += nu * std::log(a);
       f *= falling(N[(size_t)s * ns + x], nu);
     }
-    return k_nuc(r, lnK) * std::pow(xi, n - 1) * f;
+    return k_nuc(r, lnK) * (r.nuc_i0 > 0.0 ? 1.0 : std::pow(xi, n - 1) * f);
   }
   inline double rho_nuc_mean(const Rxn& r) const {
     if (!(r.Keq_T > 0.0) || n_liq == 0) return 0.0;
@@ -390,7 +510,7 @@ class Engine {
       lnK += nu * std::log(a);
       f *= ff_mean(totals[s] / n_liq, nu);
     }
-    return k_nuc(r, lnK) * std::pow(xi, n - 1) * f;
+    return k_nuc(r, lnK) * (r.nuc_i0 > 0.0 ? 1.0 : std::pow(xi, n - 1) * f);
   }
   double rho_nuc_max(const Rxn& r) {
     if (uniform_state()) {                       // one number for all sites: skip the scan when K <= 1
@@ -420,10 +540,14 @@ class Engine {
       const Rxn& r = rxns[j];
       if (r.kind == DISS) {
         if (uni && paired[j]) continue;
-        if (r.dmod > 0.0) {                // dissolution slowed by a surface layer (site dependent)
+        if (site_dependent(r)) {          // site dependent: layer modifier, affinity law, opacity model
           const uint8_t* ifc = &iface[(size_t)r.phase * ns];
           for (int x = 0; x < ns; ++x)
-            if (ifc[x]) rm = std::max(rm, r.kpow * r.dmod / (r.dmod + phi_layer(r.lphase >= 0 ? r.lphase : r.sp[0], x)));
+            if (ifc[x]) {
+              double f = diss_factor(r, x);
+              if (r.dmod > 0.0) f *= r.dmod / (r.dmod + phi_layer(r.lphase >= 0 ? r.lphase : r.sp[0], x));
+              rm = std::max(rm, r.kpow * f);
+            }
         } else if (n_if[r.phase] > 0) {
           rm = std::max(rm, r.kpow);        // constant over the interface
         }
@@ -488,14 +612,16 @@ class Engine {
     if (dm_idx.size() != (size_t)nrxn) { dm_idx.resize(nrxn); dm_p.resize(nrxn); }
     for (int j = 0; j < nrxn; ++j) {
       const Rxn& r = rxns[j];
-      if (r.kind != DISS || !(r.dmod > 0.0)) continue;
+      if (r.kind != DISS || !site_dependent(r)) continue;
       dm_idx[j].clear(); dm_p[j].clear();
       const uint8_t* ifc = &iface[(size_t)r.phase * ns];
       const int q = r.lphase >= 0 ? r.lphase : r.sp[0];
       for (int x = 0; x < ns; ++x)
         if (ifc[x]) {
+          double f = diss_factor(r, x);
+          if (r.dmod > 0.0) f *= r.dmod / (r.dmod + phi_layer(q, x));
           dm_idx[j].push_back(x);
-          dm_p[j].push_back(r.kpow * r.dmod / (r.dmod + phi_layer(q, x)) * tau_);
+          dm_p[j].push_back(r.kpow * f * tau_);
         }
     }
     if (uni) {
@@ -541,7 +667,7 @@ class Engine {
     const Rxn& r = rxns[j];
     const uint8_t* ifc = &iface[(size_t)r.phase * ns];
     const double p0 = r.kpow * tau_;
-    const bool mod = r.dmod > 0.0;               // site dependent p, tabulated in apply()
+    const bool mod = site_dependent(r);          // site dependent p, tabulated in apply()
     const size_t nd = mod ? dm_idx[j].size() : (size_t)ns;
     const bool uni = uniform_state();
     for (size_t i = 0; i < nd; ++i) {
@@ -591,14 +717,89 @@ class Engine {
     else for (int q = 0; q < r.nr; ++q) Ns[(size_t)r.rspec[q] * ns + s] -= (double)(cnt * r.rnu[q]);
   }
 
+  inline double pnu_of(const Rxn& r, int s) const {    // stoichiometric coefficient of solute s among the products
+    for (int i = 0; i < r.np; ++i) if (r.pspec[i] == s) return (double)r.pnu[i];
+    return 0.0;
+  }
+  // Affinity factor of a dissolution at per-site means nb (default: the current solution): a missing
+  // product gives 1 (infinite dilution: the plateau rate), Q >= K gives 0.
+  double aff_g(int j, const std::vector<double>* nb = nullptr) const {
+    const Rxn& r = rxns[j];
+    for (int i = 0; i < r.np; ++i) {
+      const double m = nb ? (*nb)[r.pspec[i]] : (n_liq > 0 ? totals[r.pspec[i]] / n_liq : 0.0);
+      if (!(m > 0.0)) return 1.0;
+    }
+    double lnQ = 0.0;
+    for (int i = 0; i < r.np; ++i) {
+      const double m = nb ? (*nb)[r.pspec[i]] : totals[r.pspec[i]] / n_liq;
+      lnQ += r.pnu[i] * std::log(gamma[r.pspec[i]] * xi * m);
+    }
+    const double u = (std::log(r.Keq_T) - lnQ) / r.s_aff;
+    return u > 0.0 ? 1.0 - std::exp(-std::pow(std::min(u, 50.0), r.r_exp)) : 0.0;
+  }
+
+  // Uniform mode, dissolution by an affinity law (same algorithm as numpy_engine._apply_uniform).
+  struct Dis {
+    int j = 0;
+    double R = 0.0, E = 0.0;         // base rate (events / s at affinity factor 1); events of the step
+    bool done = false, released = false;
+    std::vector<int32_t> idx;        // interface sites ...
+    std::vector<double> w;           // ... with the normalised opacity factor
+    std::vector<double> rel;         // released cells per solute (after the integration)
+  };
+  std::vector<Dis> dis;
+  std::vector<double> nbm, nb_g, nbk, Pv, P1v;    // scratch of apply_uniform: per-site means, demand
+  // E events of channel d: the solid goes now, weighted by w; the solutes are released after the
+  // integration.
+  bool dissolve_affine(Dis& d, double E) {
+    const Rxn& r = rxns[d.j];
+    d.E = E;
+    d.done = true;
+    if (!(E > 0.0) || d.idx.empty()) return false;
+    bool moved = false;
+    for (size_t i = 0; i < d.idx.size(); ++i) {
+      long cnt = stoch_round(E * d.w[i]);
+      if (cnt <= 0) continue;
+      double* npx = P(r.phase, d.idx[i]);
+      double rem;
+      if (*npx < 1.0) { rem = *npx; cnt = 1; }     // a sub-cell remainder dissolves whole
+      else rem = std::min((double)cnt, *npx);
+      *npx = std::max(*npx - (double)cnt, 0.0);
+      for (int q = 0; q < r.np; ++q) d.rel[r.pspec[q]] += stoch_round(rem * r.pnu[q]);
+      moved = true;
+    }
+    return moved;
+  }
+
   void apply_uniform(double tau_) {
     s_tot0 = totals;                               // inventory at the start of the step
+    // Dissolution by an affinity law: base rate, sites and weights; E (the events of the step) is
+    // fixed per group below.  It is a SOURCE of the precipitation that consumes its products, at the
+    // QUASI-STEADY composition of the step (damped fixed point): the map step-start -> step-end has
+    // gain -1.5, so the step-start evaluation is a period-two sawtooth of the trace reactant whose
+    // time average depends on p_max.  Without a sink the same relation keeps a long step from
+    // overshooting the apparent saturation.
+    dis.clear();
+    for (int j = 0; j < nrxn; ++j) {
+      const Rxn& r = rxns[j];
+      if (r.kind != DISS || !r.aff) continue;
+      Dis d;
+      d.j = j;
+      d.rel.assign(nspec, 0.0);
+      const uint8_t* ifc = &iface[(size_t)r.phase * ns];
+      double fsum = 0.0;
+      for (int x = 0; x < ns; ++x)
+        if (ifc[x]) { d.idx.push_back(x); d.w.push_back(r.nblk ? block_factor(r, x) : 1.0); fsum += d.w.back(); }
+      for (double& w : d.w) w /= fsum;
+      d.R = r.kpow * fsum;
+      dis.push_back(d);
+    }
     for (int j = 0; j < nrxn; ++j) {               // phase 1: unpaired dissolution and HOMO, explicit
       const Rxn& r = rxns[j];
       if (r.kind == DISS) {
-        if (!paired[j]) dissolve(j, tau_);
+        if (!paired[j] && !r.aff) dissolve(j, tau_);
       } else if (r.kind == HOMO) {
-        if (n_liq == 0) continue;
+        if (r.instant || n_liq == 0) continue;     // at equilibrium: never stepped
         const double p = rho0[j] * tau_;         // every liquid site has the same p
         const long m = (long)std::floor(p);
         long cnt = n_liq * m + binom(n_liq, p - (double)m), cap = cnt;
@@ -650,7 +851,7 @@ class Engine {
     for (size_t i = 0; i < order.size(); ++i) order[i] = (int)i;
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return dems[a].x > dems[b].x; });
     std::vector<char> done(dems.size(), 0);
-    std::vector<double> D, Dd, nu, nn, xi;
+    std::vector<double> D, Dd, nu, xi;
     for (size_t ii = 0; ii < order.size(); ++ii) {
       if (done[order[ii]]) continue;
       const int s = dems[order[ii]].s;
@@ -659,68 +860,188 @@ class Engine {
         if (!done[order[k]] && dems[order[k]].s == s) { done[order[k]] = 1; mem.push_back(order[k]); }
       }
       const int K = (int)mem.size();
-      D.assign(K, 0.0); Dd.assign(K, 0.0); nu.assign(K, 0.0); nn.assign(K, 0.0); xi.assign(K, 0.0);
+      D.assign(K, 0.0); Dd.assign(K, 0.0); nu.assign(K, 0.0); xi.assign(K, 0.0);
+      Pv.assign(K, 0.0); P1v.assign(K, 0.0);
       for (int a = 0; a < K; ++a) {
         const Dem& d = dems[mem[a]];
-        const Rxn& r = rxns[d.j];
         Dd[a] = d.Dd;
-        nu[a] = nu_of(r, s);
-        nn[a] = (double)r.nsum;
+        nu[a] = nu_of(rxns[d.j], s);                // nu_k(s)
       }
-      // With nothing of s in solution the inventory is floored: D g^n is the absolute flux
-      // (D ~ A^n, g ~ 1 / A), so the pairs dissolve into an empty solution and the precipitation
-      // catches up within the step.
+      // Dissolution by an affinity law whose product s is the limiting reactant of this group: first
+      // guess from the composition now
+      std::vector<int> feed;
+      double e0 = 0.0;
+      for (size_t di = 0; di < dis.size(); ++di) {
+        Dis& d = dis[di];
+        if (d.done) continue;
+        const double nu_d = pnu_of(rxns[d.j], s);
+        if (nu_d > 0.0) { feed.push_back((int)di); d.E = d.R * tau_ * aff_g(d.j); e0 += nu_d * d.E; }
+      }
+      // With nothing of s in solution the inventory is floored; with a source the floor is 2 % of it
+      // (an exactly empty inventory would else need 1e6 sub-steps; the cap in the growth apportioning
+      // keeps the books exact).  nb = per-site means at the start of the integration; nucleation demands
+      // are capped at the start.
       const double save = totals[s];
-      if (totals[s] < 1e-9) totals[s] = 1e-9;
-      const double A = totals[s];
-      std::vector<double> saved(nspec);
+      const double A = std::max(std::max(totals[s], 0.02 * e0), 1e-9);
+      if (totals[s] < A) totals[s] = A;
+      nbm.assign(nspec, 0.0);
+      for (int q = 0; q < nspec; ++q) nbm[q] = totals[q] / n_liq;
       for (int a = 0; a < K; ++a) {
         const Dem& d = dems[mem[a]];
-        if (d.nuc) { D[a] = std::min(d.D, nuc_bound(d.j) * (double)d.n); continue; }
-        const Rxn& r = rxns[d.j];                   // reactants absent from the solution scale with s
-        const double nus = nu_of(r, s);             // in the stoichiometric proportion of the channel
-        for (int q = 0; q < r.nr; ++q) {
-          saved[q] = totals[r.rspec[q]];
-          if (totals[r.rspec[q]] < 1e-9) totals[r.rspec[q]] = A * (double)r.rnu[q] / nus;
-        }
-        D[a] = rho_mean(d.j) * tau_ * (double)d.n;  // live demand
-        for (int q = 0; q < r.nr; ++q) totals[r.rspec[q]] = saved[q];
+        if (d.nuc) D[a] = std::min(d.D, nuc_bound(d.j) * (double)d.n);
       }
       totals[s] = save;
-      if (A > 0.0) {
-        // Integrate the group over the step.  g = fraction of s left, xi_k = events precipitated by
-        // channel k, n_k = order (mass action) of channel k, Dd_k = expected dissolution of the
-        // partner of a pair (a source that the pair precipitates back at equilibrium):
-        //   d xi_k/dt = D_k g^n_k / tau,   d g/dt = -(sum_k nu_k D_k g^n_k - sum_k nu_k Dd_k) / (A tau).
-        // Exact for one channel of any order (the one-way solution is closed form; the dissolution
-        // source is split symmetrically); for several channels the sum is matched at the current g
-        // by one power law D_eff g^n_eff (value and logarithmic slope) and solved exactly.  Stable
-        // for any stiffness: a 15th-order precipitation at SI = 1e8 or a trace reactant exhausted
-        // within the step are single steps.
-        double src = 0.0;
+      // demand(g) -> (Pv, P1v): the demand of the group on s over the step if a fraction g of it were
+      // left, and its derivative.  A precipitation channel is evaluated by exact mass action at the
+      // composition where each of its other reactants has been consumed in its stoichiometric
+      // proportion to s, N_q = N_q0 - (nu_q / nu_s) (1 - g) N_s0 -- a reactant absent from the solution
+      // exists only in that proportion, N_q = (nu_q / nu_s) g N_s0.  That is the power g^(sum of nu)
+      // when the reactants of a pair really track each other (CH in water: the relaxation to K is exact)
+      // and first order in g when the others are abundant (silicate limiting a C-S-H); with the total
+      // order always, a C-S-H would seem to stop while silicate is still there.  A nucleation channel:
+      // nu(s) times its capped demand, first order in g.
+      auto demand = [&](double g) {
+        std::fill(Pv.begin(), Pv.end(), 0.0);
+        std::fill(P1v.begin(), P1v.end(), 0.0);
+        nb_g = nbm;
+        nb_g[s] = nbm[s] * g;
+        for (int a = 0; a < K; ++a) {
+          const Dem& d = dems[mem[a]];
+          const Rxn& r = rxns[d.j];
+          if ((d.nuc && D[a] <= 0.0) || g <= 0.0) continue;
+          const double nu_s = nu[a];
+          if (d.nuc) {                             // its capped demand, first order in s
+            Pv[a] = nu_s * D[a] * g;
+            P1v[a] = nu_s * D[a];
+            continue;
+          }
+          nbk = nb_g;
+          double dlnr = nu_s / g;                  // d ln(rho) / dg
+          for (int i = 0; i < r.nr; ++i) {
+            const int q = r.rspec[i];
+            if (q == s) continue;
+            const double ratio = (double)r.rnu[i] / nu_s;
+            const double nq = nbm[q] <= 0.0 ? ratio * g * nbm[s] : nbm[q] - ratio * (1.0 - g) * nbm[s];
+            nbk[q] = std::max(nq, 0.0);
+            if (nq > 0.0) dlnr += r.rnu[i] * ratio * nbm[s] / nq;
+          }
+          double rho = r.kpow * gprod[d.j];
+          for (int i = 0; i < r.nr; ++i) rho *= std::pow(nbk[r.rspec[i]], r.rnu[i]);
+          rho *= tau_ * (double)d.n;
+          Pv[a] = nu_s * rho;
+          P1v[a] = nu_s * rho * dlnr;
+        }
+      };
+      // Integrate the group over the step (numpy_engine._apply_uniform): g = fraction of s left,
+      // xi_k = events of channel k, Dd_k = expected dissolution of the partner of a pair (a source
+      // the pair precipitates back at equilibrium), rel_src = release of s:
+      //   d xi_k/dt = rho_k(g),   d g/dt = -(sum_k nu_k rho_k(g) - sum_k nu_k Dd_k - rel_src) / (A tau).
+      // rho_k(g) comes from demand().  At each sub-step the sum is matched by one power law De g^ne
+      // (value and logarithmic slope) and the decay is solved exactly; the constant sources are split
+      // symmetrically (second order), the number of sub-steps follows the source strength.  A demand
+      // that is (nearly) first order in g with a constant source is solved exactly, whatever the
+      // stiffness -- the trace reactant limiting a C-S-H while the co-reactants are abundant, or a CH
+      // pair relaxing to K.  A 15th-order ettringite precipitation at SI = 1e8, or a trace reactant
+      // exhausted within the step, is a single step too.  Returns g at the end (xi accumulates).
+      auto integrate = [&](double rel_src) -> double {
+        if (!(A > 0.0)) return 0.0;
+        double src = rel_src;
         for (int a = 0; a < K; ++a) src += nu[a] * Dd[a];
         src /= A * tau_;
-        const int M = (int)std::min(1e6, std::max(8.0, std::ceil(20.0 * src * tau_)));   // source moves g <= 5 % per half step
+        double Pt = 0.0, P1t = 0.0;
+        demand(1.0);
+        for (int a = 0; a < K; ++a) { Pt += Pv[a]; P1t += P1v[a]; }
+        const bool linear = Pt > 0.0 && std::fabs(P1t / Pt - 1.0) < 0.02;   // g P1 / P at g = 1
+        const int M = linear ? 1 : (int)std::min(1e6, std::max(8.0, std::ceil(20.0 * src * tau_)));
         const double h = tau_ / M;
         double g = 1.0;
         for (int m = 0; m < M; ++m) {
-          g += 0.5 * src * h;
-          double P = 0.0, P1 = 0.0;
-          for (int a = 0; a < K; ++a) {
-            P += nu[a] * D[a] * std::pow(g, nn[a]);
-            P1 += nu[a] * D[a] * nn[a] * std::pow(g, nn[a] - 1.0);
+          demand(g);
+          Pt = 0.0; P1t = 0.0;
+          for (int a = 0; a < K; ++a) { Pt += Pv[a]; P1t += P1v[a]; }
+          if (M == 1 && Pt > 0.0) {                 // (nearly) first order in g: exact with the source, whatever
+            const double ne = std::max(g * P1t / Pt, 1.0);   // the stiffness -- a trace reactant limiting a C-S-H,
+            const double De = Pt / std::pow(g, ne);          // a CH pair relaxing to K
+            const double x = De * h / (A * tau_);            // g(t) = g e^-x + (src/k)(1 - e^-x), k = De/(A tau_),
+            double phi, psi;                                 // written without g_qs = src/k: that is 1e200 (or
+            if (x < 1e-4) {                                  // inf) for a nucleation rate just below its cliff,
+              phi = 1.0 - 0.5 * x + x * x / 6.0;             // and the old form overflowed to inf x 0 = nan
+              psi = 0.5 - x / 6.0 + x * x / 24.0;
+            } else {
+              phi = -std::expm1(-x) / x;                     // (1 - e^-x) / x
+              psi = (1.0 - phi) / x;                         // (x - 1 + e^-x) / x^2
+            }
+            const double int_g = h * (g * phi + src * h * psi);   // int g dt over the step
+            for (int a = 0; a < K; ++a) xi[a] += Pv[a] / (nu[a] * g) * int_g / tau_;
+            g = g * std::exp(-x) + src * h * phi;
+            continue;
           }
-          if (P > 0.0) {
-            const double ne = std::max(g * P1 / P, 1.0);
-            const double De = P / std::pow(g, ne);
+          g += 0.5 * src * h;
+          demand(g);                                // the demand AFTER the half-kick: its matched power law
+          Pt = 0.0; P1t = 0.0;                      // De g^ne is the decay of THIS sub-step
+          for (int a = 0; a < K; ++a) { Pt += Pv[a]; P1t += P1v[a]; }
+          if (Pt > 0.0) {
+            const double ne = std::max(g * P1t / Pt, 1.0);
+            const double De = Pt / std::pow(g, ne);
             double gh;
             if (ne > 1.0) gh = std::pow(std::pow(g, 1.0 - ne) + (ne - 1.0) * De * h / (A * tau_), -1.0 / (ne - 1.0));
             else gh = g * std::exp(-De * h / (A * tau_));
-            for (int a = 0; a < K; ++a) xi[a] += D[a] * std::pow(g, nn[a] - ne) * (g - gh) * A / De;
+            for (int a = 0; a < K; ++a)              // = Pv / (nu g^ne) (g - gh) A / De: the events of channel
+              xi[a] += (g - gh) * A / nu[a];        // k, int rho_k(g) dt / tau
             g = gh;
           }
-          g += 0.5 * src * h;
+          g += 0.5 * src * h;                       // no precipitation: the source alone
           if (g < 0.0) g = 0.0;
+        }
+        return g;
+      };
+      // E = R tau g at the quasi-steady composition of the step: the residual E - R tau g(end of
+      // step) is monotone in E, so it is solved by bisection (a damped iteration is not reliable:
+      // with no source the ODE takes the inventory to zero, where g = 1).  Then the solid is realized
+      // and the realized amount is the source of the final integration.
+      if (!feed.empty()) {
+        double e_max = 0.0;
+        for (int di : feed) e_max += dis[di].R * tau_;          // at affinity factor 1
+        std::vector<double> nb_end(nspec);
+        auto residual = [&](double lam) -> double {             // lam * e_max - the dissolution that the
+          double src_e = 0.0;                                   // end-of-step state would give
+          for (int di : feed) {
+            Dis& d = dis[di];
+            d.E = lam * d.R * tau_;
+            src_e += pnu_of(rxns[d.j], s) * d.E;
+          }
+          std::fill(xi.begin(), xi.end(), 0.0);
+          const double g_end = integrate(src_e);
+          for (int q = 0; q < nspec; ++q) nb_end[q] = totals[q] / n_liq;
+          nb_end[s] = A * g_end / n_liq;
+          for (int di : feed) {
+            const Rxn& r = rxns[dis[di].j];
+            for (int q = 0; q < r.np; ++q)
+              if (r.pspec[q] != s) nb_end[r.pspec[q]] += r.pnu[q] * dis[di].E / n_liq;
+          }
+          double d_new = 0.0;
+          for (int di : feed) d_new += dis[di].R * tau_ * aff_g(dis[di].j, &nb_end);
+          return lam * e_max - d_new;
+        };
+        double lo = 0.0, hi = 1.0;                  // residual is increasing: <= 0 at 0, >= 0 at 1
+        for (int it = 0; it < 60; ++it) {            // tolerance on E itself (e_max = R tau is millions of
+          const double mid = 0.5 * (lo + hi);        // events over a long step: a tolerance on lambda alone
+          const double res = residual(mid);            // would leave thousands of events of overshoot
+          if (!(res <= 0.0)) hi = mid; else lo = mid;   // (a non-finite residual must not read as "dissolve more")
+          if ((hi - lo) * e_max <= std::max(1e-4 * lo * e_max, 0.01)) break;
+        }
+        bool moved = false;
+        for (int di : feed) moved |= dissolve_affine(dis[di], 0.5 * (lo + hi) * dis[di].R * tau_);
+        if (moved) update_flags();
+      }
+      std::fill(xi.begin(), xi.end(), 0.0);
+      double rel_s = 0.0;
+      for (const Dis& d : dis) rel_s += d.rel[s];
+      integrate(rel_s);
+      for (Dis& d : dis) {                          // the released solutes are available to the growth
+        if (d.done && !d.released) {
+          for (int q = 0; q < nspec; ++q) totals[q] += d.rel[q];
+          d.released = true;
         }
       }
       for (int a = 0; a < K; ++a) {
@@ -759,18 +1080,39 @@ class Engine {
             *P(r.phase, x) += 1.0;
             ++nucleation_events;
           }
-        } else if (d.ev > 0.0) {                     // growth
-          src(r.phase);
+        } else if (d.ev > 0.0) {                     // growth: apportion d.ev over the growth sites (exact
+          src(r.phase);                              // in the total, never more than the reactants allow)
           if (p_idx.empty()) continue;
-          const double per = d.ev / (double)p_idx.size();
-          for (size_t i = 0; i < p_idx.size(); ++i) {
-            const long cnt = stoch_round(per);
+          const int n = (int)p_idx.size();
+          double avail = std::numeric_limits<double>::infinity();
+          for (int q = 0; q < r.nr; ++q) avail = std::min(avail, totals[r.rspec[q]] / (double)r.rnu[q]);
+          const long total = (long)std::min(std::floor(d.ev) + (unif(rng) < d.ev - std::floor(d.ev) ? 1.0 : 0.0),   // unbiased total
+                                            std::floor(std::max(avail, 0.0)));                                       // capped
+          const long base = total / n, extra = total % n;
+          ap_perm.resize(n); ap_plus.resize(n);
+          for (int i = 0; i < n; ++i) { ap_perm[i] = i; ap_plus[i] = 0; }
+          for (long k = 0; k < extra; ++k) {        // partial Fisher-Yates: the first `extra` get one more
+            const int j = (int)k + (int)(unif(rng) * (double)(n - (int)k));
+            std::swap(ap_perm[k], ap_perm[j]);
+            ap_plus[ap_perm[k]] = 1;
+          }
+          for (int i = 0; i < n; ++i) {
+            const long cnt = base + (ap_plus[i] ? 1 : 0);
             if (cnt > 0) grow(r, p_idx[i], p_src[i], cnt, true);
           }
         } else if (d.ev < 0.0) {                     // net dissolution of the pair
           dissolve_events(r, -d.ev);
         }
       }
+    }
+    bool moved = false;                             // affinity dissolution without a sink: explicit
+    for (Dis& d : dis)
+      if (!d.done) moved |= dissolve_affine(d, d.R * tau_ * aff_g(d.j));
+    if (moved) update_flags();
+    for (Dis& d : dis) {                            // solutes of a dissolution that no group consumed
+      if (d.released) continue;
+      for (int s = 0; s < nspec; ++s) totals[s] += d.rel[s];
+      d.released = true;
     }
   }
 
@@ -861,7 +1203,7 @@ class Engine {
     const double inf = std::numeric_limits<double>::infinity();
     update_flags();
     if (uni) update_cmean(); else update_totals();
-    update_gamma();
+    speciate();
     if (transport == 0 && !uni) layout();            // multinomial layout, part of the snapshot
     if (!uni) s_Ns = Ns;
     s_Np = Np; s_tot = totals; s_rng = rng; s_nuc = nucleation_events; s_lost = lost_solid;
@@ -879,11 +1221,11 @@ class Engine {
       if (transport == 1) walk();
       update_flags();                                 // flags, mean concentrations and activities belong to
       if (uni) update_cmean(); else update_totals();  // the restored state, not to the previous attempt
-      update_gamma();
+      speciate();
       apply(tau_);
       update_flags();
       if (uni) update_cmean(); else update_totals();
-      update_gamma();
+      speciate();
       post = rho_max_all();
       post_n = uni ? 0.0 : nuc_ratio_all();
       return !violated && post * tau_ <= p_max * (1.0 + 1e-9) && post_n * tau_ <= 1.0 * (1.0 + 1e-9);

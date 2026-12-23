@@ -16,13 +16,15 @@ cdef extern from "core.hpp" namespace "hydratica":
         Engine(unsigned long long seed) except +
         void setup(int, int, int, double, double, double, int, int, int, double, double, double)
         void add_species(double, double, double)
-        void add_phase(double, double)
-        void add_reaction(int, int, double, int, int, int*, int*, int*, int*, double, double, int, double, double, int*, int, int*, double*, int, double, int, double)
+        void add_phase(double, double, int)
+        void add_reaction(int, int, double, int, int, int*, int*, int*, int*, double, double, int, double, double, int*, int, int*, double*, int, double, int, double, int, double, double, int*, double*, double*, int, double, double, int)
         void finalize()
         void materialize()
         void update_flags()
         void update_totals()
         double rho_mean(int)
+        double diss_factor_site(int, int)
+        double nuc_rate_mean(int)
         double step(double)
         int ns, nspec, nphase, nrxn, n_liq
         double t, tau, tau_t, rho_max
@@ -50,12 +52,14 @@ cdef class Core:
     def add_species(self, double D, double z2, double ka):
         self.e.add_species(D, z2, ka)
 
-    def add_phase(self, double nfull, double pack=1.0):
-        self.e.add_phase(nfull, pack)
+    def add_phase(self, double nfull, double pack=1.0, int permeable=0):
+        self.e.add_phase(nfull, pack, permeable)
 
     def add_reaction(self, int kind, int phase, double k, rspec, rnu, pspec, pnu,
                      double K298=0.0, double dH_rx=0.0, int nuc_mode=0, double nuc_k0=0.0, double nuc_W=0.0,
-                     nucph=(), sphases=(), spnu=(), double dmod=0.0, int lphase=-1, double nuc_pn=0.0):
+                     nucph=(), sphases=(), spnu=(), double dmod=0.0, int lphase=-1, double nuc_pn=0.0,
+                     int aff=0, double s_aff=0.0, double r_exp=0.0, blkph=(), blketa=(), blkpmax=(),
+                     double nuc_i0=0.0, double nuc_q=0.0, int instant=0):
         cdef int rs[8]
         cdef int rn[8]
         cdef int ps[8]
@@ -63,10 +67,13 @@ cdef class Core:
         cdef int nph[8]
         cdef int sph[8]
         cdef double spn[8]
-        cdef int i, nr = len(rspec), np_ = len(pspec), nn = len(nucph), ns_ = len(sphases)
+        cdef int bph[8]
+        cdef double bet[8]
+        cdef double bpm[8]
+        cdef int i, nr = len(rspec), np_ = len(pspec), nn = len(nucph), ns_ = len(sphases), nb_ = len(blkph)
         for i in range(8):
-            rs[i] = rn[i] = ps[i] = pn[i] = nph[i] = sph[i] = 0
-            spn[i] = 0.0
+            rs[i] = rn[i] = ps[i] = pn[i] = nph[i] = sph[i] = bph[i] = 0
+            spn[i] = bet[i] = bpm[i] = 0.0
         for i in range(nr):
             rs[i] = rspec[i]; rn[i] = rnu[i]
         for i in range(np_):
@@ -75,8 +82,11 @@ cdef class Core:
             nph[i] = nucph[i]
         for i in range(ns_):
             sph[i] = sphases[i]; spn[i] = spnu[i]
+        for i in range(nb_):
+            bph[i] = blkph[i]; bet[i] = blketa[i]; bpm[i] = blkpmax[i]
         self.e.add_reaction(kind, phase, k, nr, np_, rs, rn, ps, pn, K298, dH_rx, nuc_mode, nuc_k0, nuc_W, nph, nn,
-                            sph, spn, ns_, dmod, lphase, nuc_pn)
+                            sph, spn, ns_, dmod, lphase, nuc_pn, aff, s_aff, r_exp, bph, bet, bpm, nb_,
+                            nuc_i0, nuc_q, instant)
 
     def finalize(self):
         self.e.finalize()
@@ -126,6 +136,14 @@ cdef class Core:
     def rho_mean(self, int j):
         """Propensity of reaction j from the mean concentrations (uniform mode)."""
         return self.e.rho_mean(j)
+
+    def diss_factor_site(self, int j, int x):
+        """Site factor on the dissolution propensity j at site x (affinity law x opacity model)."""
+        return self.e.diss_factor_site(j, x)
+
+    def nuc_rate_mean(self, int j):
+        """Nucleation propensity of the PREC reaction j from the mean concentrations (uniform mode)."""
+        return self.e.nuc_rate_mean(j)
 
     def solid_total(self, int p):
         return self.e.solid_total(p)

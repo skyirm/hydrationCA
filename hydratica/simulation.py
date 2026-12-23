@@ -35,9 +35,15 @@ def _split(r):
     nuc = r.nuc
     mode = 0 if nuc is None else (1 if nuc.mode == "homo" else 2)
     nph = [] if nuc is None else list(nuc.phases or [])
+    blk = list((r.blocking or {}).items())
     return (rs, rn, ps, pn, (r.K298 or 0.0), r.dH_rx, mode, (nuc.k0 if nuc else 0.0), (nuc.W_tilde if nuc else 0.0),
             nph, list(r.solid_products.keys()), list(r.solid_products.values()), r.diss_modifier, r.layer_phase,
-            (getattr(nuc, "p_nuc", 0.0) if nuc else 0.0))
+            (getattr(nuc, "p_nuc", 0.0) if nuc else 0.0),
+            1 if r.affinity is not None else 0, (r.affinity.s if r.affinity else 0.0),
+            (r.affinity.r if r.affinity else 0.0),
+            [q for q, _ in blk], [v[0] for _, v in blk], [v[1] for _, v in blk],
+            (getattr(nuc, "i0", 0.0) if nuc else 0.0), (getattr(nuc, "q", 0.0) if nuc else 0.0),
+            1 if r.instant else 0)
 
 
 class Simulation:
@@ -55,6 +61,7 @@ class Simulation:
         self.ns, self.nspec, self.nphase = nx * ny * nz, len(solutes), len(phases)
         self.xi = float(xi)
         self.Nfull = np.array([max(1, int(round(1.0 / (xi * p.molar_volume)))) for p in phases], dtype=np.int64)
+        self.phases, self.solutes = list(phases), list(solutes)
         if engine == "numpy":
             self.core = None
             self._np = NumPyEngine(lam, nx, ny, nz, solutes, phases, reactions, xi, T, transport, mix_style,
@@ -68,7 +75,8 @@ class Simulation:
             for s in solutes:
                 self.core.add_species(float(s.D), float(s.charge ** 2), float(s.kielland_a))
             for p in phases:
-                self.core.add_phase(float(max(1, int(round(1.0 / (xi * p.molar_volume))))), float(getattr(p, "packing", 1.0)))
+                self.core.add_phase(float(max(1, int(round(1.0 / (xi * p.molar_volume))))), float(getattr(p, "packing", 1.0)),
+                                    1 if getattr(p, "permeable", False) else 0)
             for r in reactions:
                 self.core.add_reaction(int(r.kind), int(r.phase), float(r.k(T)), *_split(r))
             self.core.finalize()
