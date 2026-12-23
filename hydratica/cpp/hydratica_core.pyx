@@ -14,10 +14,10 @@ cnp.import_array()
 cdef extern from "core.hpp" namespace "hydratica":
     cdef cppclass Engine:
         Engine(unsigned long long seed) except +
-        void setup(int, int, int, double, double, double, int, int, int, double, double)
+        void setup(int, int, int, double, double, double, int, int, int, double, double, double)
         void add_species(double, double, double)
-        void add_phase(double)
-        void add_reaction(int, int, double, int, int, int*, int*, int*, int*, double, double, int, double, double, int*, int)
+        void add_phase(double, double)
+        void add_reaction(int, int, double, int, int, int*, int*, int*, int*, double, double, int, double, double, int*, int, int*, double*, int, double, int, double)
         void finalize()
         void materialize()
         void update_flags()
@@ -26,7 +26,7 @@ cdef extern from "core.hpp" namespace "hydratica":
         double step(double)
         int ns, nspec, nphase, nrxn, n_liq
         double t, tau, tau_t, rho_max
-        long long nsteps, overdraft, nucleation_events
+        long long nsteps, overdraft, nucleation_events, lost_solid
         vector[double] Ns, Np, Nfull, totals
         long long solid_total(int)
         long long n_interface(int)
@@ -43,33 +43,40 @@ cdef class Core:
 
     # ---------------------------------------------------------------- definition
     def setup(self, int nx, int ny, int nz, double lam, double xi, double T,
-              int transport, int mix_style, int act_model, double p_max, double tau_max=math.inf):
-        self.e.setup(nx, ny, nz, lam, xi, T, transport, mix_style, act_model, p_max, tau_max)
+              int transport, int mix_style, int act_model, double p_max, double tau_max=math.inf,
+              double p_nuc=0.0):
+        self.e.setup(nx, ny, nz, lam, xi, T, transport, mix_style, act_model, p_max, tau_max, p_nuc)
 
     def add_species(self, double D, double z2, double ka):
         self.e.add_species(D, z2, ka)
 
-    def add_phase(self, double nfull):
-        self.e.add_phase(nfull)
+    def add_phase(self, double nfull, double pack=1.0):
+        self.e.add_phase(nfull, pack)
 
     def add_reaction(self, int kind, int phase, double k, rspec, rnu, pspec, pnu,
                      double K298=0.0, double dH_rx=0.0, int nuc_mode=0, double nuc_k0=0.0, double nuc_W=0.0,
-                     nucph=()):
+                     nucph=(), sphases=(), spnu=(), double dmod=0.0, int lphase=-1, double nuc_pn=0.0):
         cdef int rs[8]
         cdef int rn[8]
         cdef int ps[8]
         cdef int pn[8]
         cdef int nph[8]
-        cdef int i, nr = len(rspec), np_ = len(pspec), nn = len(nucph)
+        cdef int sph[8]
+        cdef double spn[8]
+        cdef int i, nr = len(rspec), np_ = len(pspec), nn = len(nucph), ns_ = len(sphases)
         for i in range(8):
-            rs[i] = rn[i] = ps[i] = pn[i] = nph[i] = 0
+            rs[i] = rn[i] = ps[i] = pn[i] = nph[i] = sph[i] = 0
+            spn[i] = 0.0
         for i in range(nr):
             rs[i] = rspec[i]; rn[i] = rnu[i]
         for i in range(np_):
             ps[i] = pspec[i]; pn[i] = pnu[i]
         for i in range(nn):
             nph[i] = nucph[i]
-        self.e.add_reaction(kind, phase, k, nr, np_, rs, rn, ps, pn, K298, dH_rx, nuc_mode, nuc_k0, nuc_W, nph, nn)
+        for i in range(ns_):
+            sph[i] = sphases[i]; spn[i] = spnu[i]
+        self.e.add_reaction(kind, phase, k, nr, np_, rs, rn, ps, pn, K298, dH_rx, nuc_mode, nuc_k0, nuc_W, nph, nn,
+                            sph, spn, ns_, dmod, lphase, nuc_pn)
 
     def finalize(self):
         self.e.finalize()
@@ -153,6 +160,10 @@ cdef class Core:
     @property
     def nucleation_events(self):
         return self.e.nucleation_events
+
+    @property
+    def lost_solid(self):
+        return self.e.lost_solid
 
     @property
     def n_liq(self):

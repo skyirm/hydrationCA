@@ -35,6 +35,9 @@ class Solute:
 class Phase:
     name: str
     molar_volume: float       # m^3 mol^-1
+    packing: float = 1.0      # solid fraction a site may reach by precipitation of this phase (1: the
+                              # site fills up; < 1: a porous product such as a C-S-H gel -- the excess
+                              # grows outward, so a product layer never closes the pore space)
 
 
 @dataclass
@@ -55,6 +58,8 @@ class Nucleation:
     W_tilde: float
     mode: str = "hetero"      # "homo": any liquid site; "hetero": liquid sites adjacent to `phases`
     phases: tuple = ()        # solid phases whose surfaces catalyse nucleation; empty = any other phase
+    p_nuc: float = 0.0        # bound on rho_nuc * tau for this channel (0: the engine default): the
+                              # fraction of the eligible sites that may nucleate in one step
 
 
 @dataclass
@@ -78,6 +83,13 @@ class Reaction:
     K298: float = None         # equilibrium constant (mol m^-3 scale) of the reversible pair
     dH_rx: float = 0.0         # reaction enthalpy, J/mol (van't Hoff)
     nuc: "Nucleation" = None   # only for PREC
+    solid_products: Dict[int, float] = field(default_factory=dict)   # DISS: phase -> cells per event (may be fractional)
+    diss_modifier: float = 0.0  # DISS: rho is multiplied by phi0 / (phi0 + phi_m), phi0 = diss_modifier,
+                                # phi_m = volume fraction of the layer phase averaged over the site and
+                                # its neighbours.  Bullard 2008 assumes the C3S dissolution rate to be
+                                # "inversely proportional to the volume fraction of metastable C-S-H(m)"
+                                # without giving the function; this is our form.
+    layer_phase: int = -1        # phase whose fraction slows the dissolution; default: first solid product
 
     @property
     def order(self) -> int:
@@ -97,6 +109,15 @@ def k_nucleation(k0, W_tilde, T, K):
     if W_tilde <= 0.0:
         return k0
     return k0 * math.exp(-W_tilde / (T ** 3 * math.log(K) ** 2))
+
+
+def incongruent_dissolution(phase, products: Dict[int, float], solid_products: Dict[int, float],
+                            k298: float, name: str = "diss", diss_modifier: float = 0.0) -> Reaction:
+    """A DISS reaction that leaves a solid residue in place, e.g. a metastable surface layer:
+    1 solid cell of `phase` -> solute `products` + `solid_products` cells (all per event, fractional
+    stoichiometries are rounded stochastically)."""
+    return Reaction(DISS, {}, dict(products), phase, k298, 0.0, name=name,
+                    solid_products=dict(solid_products), diss_modifier=diss_modifier)
 
 
 def arrhenius(k_ref, dH_act, T, T_ref=298.15):

@@ -5,15 +5,17 @@ HydratiCA 的独立复现与扩展。HydratiCA 是 Bullard（NIST / Texas A&M）
 - 算法：Bullard, *Modelling Simul. Mater. Sci. Eng.* **15** (2007) 711–738
 - 并行化与验证算例：Bullard 等, *MSME* **18** (2010) 025007
 
-## 当前状态（v0.3.0）
+## 当前状态（v0.4.0）
 
 | 已实现并验证 | 尚未实现 |
 |---|---|
-| 溶解/沉淀（DISS/PREC）、均相反应（HOMO）、**成核（式 18–19，均相/异相）**、产物层钝化；完全混合与随机游走传输；Davies / 扩展 Debye–Hückel 活度；温度依赖（细致平衡精确成立）；**高阶反应（钙矾石，15 个反应物 cell）** | 多固相及多固相产物反应（C₃S → C-S-H + CH）；真实水泥化学；热力学数据库导入；并行 |
-| 2007 年论文算例 1/3/5/6 全部对上；算例 7（成核）定性复现；2010 年 CH/纯水 100³ 算例速率偏差 ≤ 0.5%、平衡偏差 ≈ 0.5%（络合的算子分裂误差，来源明确）；2010 年钙矾石平衡与热力学参考差 ≤ 0.01 mmol/L、与 GEMS 差 ≤ 0.05 mmol/L | 真实水泥浆体演示（论文 2010 第 3.4 节） |
-| NumPy 参考引擎 + C++/Cython 内核（同语义，交叉一致）；`pip install -e .`；21 项回归测试 | 100³ 每步 27 ms，待优化 |
+| 溶解/沉淀（DISS/PREC）、均相反应（HOMO）、**成核（式 18–19，均相/异相）**、产物层钝化；完全混合与随机游走传输；Davies / 扩展 Debye–Hückel 活度；温度依赖（细致平衡精确成立）；**高阶反应（钙矾石，15 个反应物 cell）**；**多固相与多固相产物、C₃S 水化机理（Bullard 2008：C₃S、C-S-H(m)/(I)/(II)、CH）**；mean 模式沉淀/成核通道的 ODE 积分（消除快可逆对与痕量反应物的刚性）；多孔产物（`packing`） | 真实水泥化学（C₂S/C₃A/C₄AF/石膏、固溶体）；热力学数据库导入；论文 2008 的 [Ca²⁺][OH⁻] 溶解减慢项（函数形式未给）；并行 |
+| 2007 年论文算例 1/3/5/6 全部对上；算例 7（成核）定性复现；2010 年 CH/纯水 100³ 算例速率偏差 ≤ 0.5%、平衡偏差 ≈ 0.5%（络合的算子分裂误差，来源明确）；2010 年钙矾石平衡与热力学参考差 ≤ 0.01 mmol/L、与 GEMS 差 ≤ 0.05 mmol/L；**C₃S 水化（50³，3 h，83 s）：Ca 平台 22 mM、Si 痕量、诱导→加速→完成的 α(t)，Ca/Si 1.5** | 真实水泥浆体演示（论文 2010 第 3.4 节）；C₃S 加速期的时间尺度（本项目 ~2 h，论文 ~10 h） |
+| NumPy 参考引擎 + C++/Cython 内核（同语义，交叉一致）；`pip install -e .`；40 项回归测试 | 逐格点模式 100³ 每步 27 ms，待优化（mean 模式 C₃S 50³ 每步 51 ms，但只需 ~1600 步） |
 
 详细结果与路线图见 [docs/PROGRESS.md](docs/PROGRESS.md)。
+
+![C₃S 水化：中心切片随时间的变化](docs/figures/c3s_50_slice.png)
 
 ## 目录
 
@@ -27,14 +29,17 @@ hydratica/            代码包
   ch_case_2010.py     2010 年 CH/纯水 100³ 算例（--walk 随机游走演示）
   nucleation_case_2007_ex7.py   算例 7：成核与微结构（有种 / 无种）
   ettringite_case_2010.py       2010 年钙矾石平衡算例（含 NaOH 变体）
-tests/                pytest 回归测试（21 项）
+  c3s_case_2008.py              Bullard 2008 C₃S 水化机理（五固相、介稳层、成核），出图
+  plotting.py                   格点相图（中心切片 / 表面投影）与历史图
+tests/                pytest 回归测试（40 项）
 docs/
   ARCHITECTURE.md     架构设计、数据模型、时间步算法、与论文的差异、扩展路线 E1–E8
   PROGRESS.md         进度、验证结果、技术债、换机恢复指南
   文献索引.md          论文清单（Zotero key、DOI、本地 PDF）
   精读报告/           8 方向对比、水平集三部曲与 AI 驱动、HydratiCA 算法复现笔记
   papers/             HydratiCA 谱系原始论文 PDF（9 篇）
-  results/            100³、算例 7、钙矾石的运行输出
+  results/            100³、算例 7、钙矾石、C₃S 的运行输出
+  figures/            C₃S 水化的切片 / 表面 / 历史图
 ```
 
 ## 快速开始
@@ -42,10 +47,12 @@ docs/
 ```bash
 pip install -r requirements.txt
 pip install -e .                     # 构建内核（无 C++ 编译器时：HYDRATICA_NO_CPP=1 pip install -e .）
-python -m pytest                     # 21 项回归测试，约 30 s
+python -m pytest                     # 40 项回归测试，约 1.5 分钟
 python -m hydratica.verify_2007      # 2007 年论文四个算例，约 1 分钟
 python -m hydratica.ettringite_case_2010          # 钙矾石平衡，约 5 s
 python -m hydratica.nucleation_case_2007_ex7 --quick   # 成核算例，约 1 分钟
+python -m hydratica.c3s_case_2008 --quick          # C₃S 水化 32³、3 h，约 30 s，图写到 docs/figures/
+python -m hydratica.c3s_case_2008 --n 50           # 50³，约 1.5 分钟
 python -m hydratica.ch_case_2010     # 100³，三个温度，约 8 分钟
 ```
 

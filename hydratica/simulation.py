@@ -35,13 +35,17 @@ def _split(r):
     nuc = r.nuc
     mode = 0 if nuc is None else (1 if nuc.mode == "homo" else 2)
     nph = [] if nuc is None else list(nuc.phases or [])
-    return rs, rn, ps, pn, (r.K298 or 0.0), r.dH_rx, mode, (nuc.k0 if nuc else 0.0), (nuc.W_tilde if nuc else 0.0), nph
+    return (rs, rn, ps, pn, (r.K298 or 0.0), r.dH_rx, mode, (nuc.k0 if nuc else 0.0), (nuc.W_tilde if nuc else 0.0),
+            nph, list(r.solid_products.keys()), list(r.solid_products.values()), r.diss_modifier, r.layer_phase,
+            (getattr(nuc, "p_nuc", 0.0) if nuc else 0.0))
 
 
 class Simulation:
     def __init__(self, lam, nx, ny, nz, solutes, phases, reactions, xi, T=298.15,
                  transport="mix", mix_style="multinomial", p_max=1.0, activity="ideal",
-                 seed=0, engine="auto", tau_max=math.inf):
+                 seed=0, engine="auto", tau_max=math.inf, p_nuc=0.0):
+        """p_nuc: bound on rho_nuc * tau (0: p_max) = the fraction of the eligible sites that may
+        nucleate in one step."""
         if engine == "auto":
             engine = "cpp" if HAS_CPP else "numpy"
         if engine == "cpp" and not HAS_CPP:
@@ -54,16 +58,17 @@ class Simulation:
         if engine == "numpy":
             self.core = None
             self._np = NumPyEngine(lam, nx, ny, nz, solutes, phases, reactions, xi, T, transport, mix_style,
-                                   p_max, activity, seed, tau_max)
+                                   p_max, activity, seed, tau_max, p_nuc)
         else:
             self._np = None
             self.core = _Core(seed)
             self.core.setup(nx, ny, nz, float(lam), float(xi), float(T), 0 if transport == "mix" else 1,
-                            0 if mix_style == "multinomial" else 1, _ACT[activity], float(p_max), float(tau_max))
+                            0 if mix_style == "multinomial" else 1, _ACT[activity], float(p_max), float(tau_max),
+                            float(p_nuc))
             for s in solutes:
                 self.core.add_species(float(s.D), float(s.charge ** 2), float(s.kielland_a))
             for p in phases:
-                self.core.add_phase(float(max(1, int(round(1.0 / (xi * p.molar_volume))))))
+                self.core.add_phase(float(max(1, int(round(1.0 / (xi * p.molar_volume))))), float(getattr(p, "packing", 1.0)))
             for r in reactions:
                 self.core.add_reaction(int(r.kind), int(r.phase), float(r.k(T)), *_split(r))
             self.core.finalize()
@@ -116,6 +121,10 @@ class Simulation:
     def nucleation_events(self):
         return self._np.nucleation_events if self.core is None else self.core.nucleation_events
 
+    @property
+    def lost_solid(self):
+        return self._np.lost_solid if self.core is None else self.core.lost_solid
+
     def set_solids(self, phase, mask):
         """Fill the sites selected by `mask` (any shape) completely with `phase`; other phases untouched."""
         Np = self.Np
@@ -155,15 +164,18 @@ class Simulation:
         return int(((Np > 0) & (Np[nbr] == 0).any(axis=0)).sum())
 
     # ------------------------------------------------------------------ run
-    def run(self, t_end, sample_every=1, max_steps=None):
-        """Advance to t_end; returns dict(t, totals[nsamp, nspec], solid[nsamp, nphase], n_iface, tau, nuc)."""
-        T, TOT, SOL, NIF, TAU, NUC = [], [], [], [], [], []
+    def run(self, t_end, sample_every=1, max_steps=None, snapshot_times=()):
+        """Advance to t_end; returns dict(t, totals[nsamp, nspec], solid[nsamp, nphase], n_liq[nsamp],
+        n_iface, tau, nuc, snaps={t: Np[nphase, ns] at the first step past each requested time})."""
+        T, TOT, SOL, NL, NIF, TAU, NUC, SNAPS = [], [], [], [], [], [], [], {}
+        pending = sorted(snapshot_times)
 
         def rec():
             T.append(self.t)
             TOT.append(self.Ns.sum(axis=1).copy() if self.core is None else self.core.get_totals())
             SOL.append(self.Np.sum(axis=1).copy() if self.core is None
                         else [self.core.solid_total(p) for p in range(self.nphase)])
+            NL.append(self.n_liq)
             NIF.append([self.n_interface(p) for p in range(self.nphase)])
             TAU.append(self._np.tau if self.core is None else self.core.tau)
             NUC.append(self.nucleation_events)
@@ -176,9 +188,15 @@ class Simulation:
                 break
             if self.nsteps % sample_every == 0:
                 rec()
+            while pending and self.t >= pending[0] - 1e-15:
+                SNAPS[pending.pop(0)] = self.Np.copy()
         if T[-1] != self.t:
             rec()
+        while pending and pending[0] <= self.t + 1e-15:
+            SNAPS[pending.pop(0)] = self.Np.copy()
         return {"t": np.asarray(T), "totals": np.asarray(TOT, dtype=float).reshape(len(T), self.nspec),
                 "solid": np.asarray(SOL, dtype=float).reshape(len(T), self.nphase),
+                "n_liq": np.asarray(NL, dtype=np.int64),
                 "n_iface": np.asarray(NIF, dtype=np.int64).reshape(len(T), self.nphase),
-                "tau": np.asarray(TAU, dtype=float), "nuc": np.asarray(NUC, dtype=np.int64)}
+                "tau": np.asarray(TAU, dtype=float), "nuc": np.asarray(NUC, dtype=np.int64),
+                "snaps": SNAPS}
