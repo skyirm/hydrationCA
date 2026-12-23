@@ -271,11 +271,14 @@ class Engine {
     for (int i = 0; i < r.nr; ++i) f *= falling(Ns[(size_t)r.rspec[i] * ns + site], r.rnu[i]);
     return r.kpow * f;
   }
+  // Uniform (mean) mode uses Nbar^nu instead of the falling factorial: under multinomial complete
+  // mixing N is Poisson(Nbar) whose factorial moments are exactly Nbar^nu (same as numpy_engine._ff).
+  inline double ff_mean(double nbar, int nu) const { return std::pow(nbar, nu); }
   inline double rho_mean(int j) const {             // mean concentrations (uniform mode)
     const Rxn& r = rxns[j];
     if (r.kind == DISS) return r.kpow;
     double f = gprod[j];
-    for (int i = 0; i < r.nr; ++i) f *= falling(totals[r.rspec[i]] / n_liq, r.rnu[i]);
+    for (int i = 0; i < r.nr; ++i) f *= ff_mean(totals[r.rspec[i]] / n_liq, r.rnu[i]);
     return r.kpow * f;
   }
 
@@ -332,7 +335,7 @@ class Engine {
       double a = gamma[s] * xi * totals[s] / n_liq;
       if (!(a > 0.0)) return 0.0;
       lnK += nu * std::log(a);
-      f *= falling(totals[s] / n_liq, nu);
+      f *= ff_mean(totals[s] / n_liq, nu);
     }
     return k_nuc(r, lnK) * std::pow(xi, n - 1) * f;
   }

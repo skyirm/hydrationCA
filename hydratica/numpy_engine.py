@@ -46,6 +46,10 @@ def _falling(N, nu):
     return out
 
 
+def _mean_power(N, nu):
+    return N ** nu
+
+
 class NumPyEngine:
     def __init__(self, lam, nx, ny, nz, solutes, phases, reactions, xi, T=298.15,
                  transport="mix", mix_style="multinomial", p_max=1.0, activity="ideal",
@@ -140,6 +144,13 @@ class NumPyEngine:
     def _uniform(self):
         return self.transport == "mix" and self.mix_style == "mean"
 
+    def _ff(self, N, nu):
+        """Mass-action term.  Stochastic modes: the falling factorial (N)_nu (Eq. 6).  Uniform
+        (mean) mode: N^nu, because under multinomial complete mixing N is Poisson with mean
+        Nbar and the factorial moments of a Poisson distribution are exactly Nbar^nu -- using
+        (Nbar)_nu there would bias high-order reactions (ettringite: 15 reactant cells)."""
+        return _mean_power(N, nu) if self._uniform() else _falling(N, nu)
+
     # ------------------------------------------------------------------ transport
     def _layout(self):
         """Complete mixing: redistribute the solute cells uniformly over the liquid sites."""
@@ -199,7 +210,7 @@ class NumPyEngine:
                         a = self.gamma[s] * self.xi * self.Ns[s, idx]
                         with np.errstate(divide="ignore", invalid="ignore"):
                             lnK = lnK + nu * np.log(a)
-                        f *= _falling(self.Ns[s, idx], nu)
+                        f *= self._ff(self.Ns[s, idx], nu)
                     lnK = np.where(np.isfinite(lnK), lnK, -np.inf)
                     kn = np.where(lnK > 0, nuc.k0 * np.exp(-nuc.W_tilde / (self.T ** 3 * lnK ** 2)), 0.0)
                     rho[idx] = kn * f
@@ -207,7 +218,7 @@ class NumPyEngine:
                 mask = ~self.isfull
                 rho = np.full(self.ns, self.kT[j] * self.xi ** (r.order - 1))
                 for s, nu in r.reactants.items():
-                    rho *= self.gamma[s] ** nu * _falling(self.Ns[s], nu)
+                    rho *= self.gamma[s] ** nu * self._ff(self.Ns[s], nu)
             elif r.kind == DISS:
                 mask = self.iface[r.phase]
                 rho = np.full(self.ns, self.kT[j] / (self.xi * self.lam))
@@ -216,7 +227,7 @@ class NumPyEngine:
                 rho = np.zeros(self.ns)
                 f = np.full(idx.size, self.kT[j] * self.xi ** (r.order - 1) / self.lam)
                 for s, nu in r.reactants.items():
-                    f *= self.gamma[s] ** nu * _falling(self.Ns[s, src], nu)
+                    f *= self.gamma[s] ** nu * self._ff(self.Ns[s, src], nu)
                 rho[idx] = f
                 mask = np.zeros(self.ns, dtype=bool)
                 mask[idx] = True

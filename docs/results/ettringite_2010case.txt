@@ -1,0 +1,30 @@
+engine: auto
+ettringite, 16^3 sites, lambda = 3 um, xi = 0.5, k_diss = 1e-08 (choice), T = 298.15 K, NaOH = 0 mmol/L, start 4x supersaturated
+
+  50009 steps for 1000 s (3.2 s), overdraft 0; solid cells 28967936 -> 28974176
+  species     lattice   fsolve  GEMS(paper)  HydratiCA(paper)   mmol/L
+  Ca2+          1.805    1.797        1.800             1.830
+  OH-           1.333    1.327        1.290             1.310
+  SO4^2-        0.812    0.809        0.840             0.850
+  Al(OH)4-      0.681    0.678        0.660             0.670
+  CaSO4^0       0.209    0.208          nan               nan
+  CaOH+         0.028    0.029          nan               nan
+
+  max |lattice - fsolve| = 0.008 mmol/L (consistency; target <= 0.05)
+  max |lattice - GEMS|   = 0.043 mmol/L (activity-model difference vs GEMS)
+
+engine: auto
+ettringite, 16^3 sites, lambda = 3 um, xi = 0.5, k_diss = 1e-08 (choice), T = 298.15 K, NaOH = 5 mmol/L, start 4x supersaturated
+
+  50012 steps for 1000 s (3.3 s), overdraft 0; solid cells 28967936 -> 28975018
+  species     lattice   fsolve  GEMS(paper)  HydratiCA(paper)   mmol/L
+  Ca2+          1.075    1.080        1.800             1.830
+  OH-           5.743    5.746        1.290             1.310
+  SO4^2-        0.535    0.538        0.840             0.850
+  Al(OH)4-      0.406    0.409        0.660             0.670
+  CaSO4^0       0.074    0.074          nan               nan
+  CaOH+         0.069    0.071          nan               nan
+
+  max |lattice - fsolve| = 0.005 mmol/L (consistency; target <= 0.05)
+  (GEMS / HydratiCA values from the paper are for pure water: not comparable here)
+
