@@ -88,6 +88,25 @@ class Nucleation:
 
 
 @dataclass
+class Growth:
+    """Net growth law of the end members of an IDEAL SOLID SOLUTION (Bullard & Scherer 2016, JACS
+    99:4137; Bullard et al. 2018, JACS 101:1453, Eq. 10):
+
+        dN/dt = k A (beta_Tot - 1)^power,   beta_Tot = sum_m beta_m,   share of end member m = beta_m / beta_Tot
+
+    beta_m = Q_m / K_m is the saturation index of end member m and `members` lists the PREC
+    reactions of all of them (reaction indices); every member carries the same Growth object.
+    A is the area of every lattice site that holds any end member (a site counts once, whatever
+    its composition) and each precipitated cell of end member m consumes the reactants of
+    reaction members[m].  The law is taken as a NET rate: beta_Tot < 1 dissolves the solid in the
+    proportions of its end members (the paper gives the law for growth only).  Uniform mode only;
+    k in mol m^-2 s^-1."""
+    members: tuple
+    k298: float
+    power: int = 3
+
+
+@dataclass
 class Reaction:
     """kind HOMO: reactants (solutes) -> products (solutes), r = k * prod(a_react^nu)
                  k in (mol m^-3)^(1-n) s^-1
@@ -124,6 +143,9 @@ class Reaction:
                                 # fraction of the lattice site occupied by q.  (Several phases: our sum.)
     instant: bool = False        # HOMO of the form A + B <-> C kept at equilibrium at all times (the limit
                                 # k -> infinity of a fast aqueous reaction); uniform mode only
+    growth: Growth = None        # PREC: this phase is an end member of a solid solution whose net growth
+                                 # follows chemistry.Growth instead of mass action (no DISS partner then;
+                                 # uniform mode only)
 
     @property
     def order(self) -> int:
@@ -211,6 +233,16 @@ def aqueous_equilibrium(reactants: Dict[int, int], products: Dict[int, int], lnK
     return Reaction(HOMO, dict(reactants), dict(products), k298=0.0, name=name,
                     K298=math.exp(lnK) * 1000.0 ** (sum(products.values()) - sum(reactants.values())),
                     dH_rx=dH_rx, instant=True)
+
+
+def solid_solution(members, k298, power=3, first=0):
+    """The PREC reactions of the end members of an ideal solid solution (see Growth), sharing one
+    growth law.  members: [(phase, reactants, lnK, name), ...] in the order in which they will
+    appear in the reaction list, the first at index `first`; lnK with activities in mol/L."""
+    g = Growth(members=tuple(range(first, first + len(members))), k298=k298, power=int(power))
+    return [Reaction(PREC, dict(st), {}, ph, 0.0, 0.0, name=name,
+                     K298=math.exp(lnk) * 1000.0 ** sum(st.values()), growth=g)
+            for ph, st, lnk, name in members]
 
 
 def check_detailed_balance(r_fwd: Reaction, r_rev: Reaction, K298: float, dH_rx: float, T):

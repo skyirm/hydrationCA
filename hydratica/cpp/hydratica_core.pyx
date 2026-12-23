@@ -14,11 +14,12 @@ cnp.import_array()
 cdef extern from "core.hpp" namespace "hydratica":
     cdef cppclass Engine:
         Engine(unsigned long long seed) except +
-        void setup(int, int, int, double, double, double, int, int, int, double, double, double)
+        void setup(int, int, int, double, double, double, int, int, int, double, double, double, int)
         void add_species(double, double, double)
         void add_phase(double, double, int)
         void add_reaction(int, int, double, int, int, int*, int*, int*, int*, double, double, int, double, double, int*, int, int*, double*, int, double, int, double, int, double, double, int*, double*, double*, int, double, double, int)
-        void finalize()
+        void set_growth(int, int*, int, double, double) except +
+        void finalize() except +
         void materialize()
         void update_flags()
         void update_totals()
@@ -46,8 +47,8 @@ cdef class Core:
     # ---------------------------------------------------------------- definition
     def setup(self, int nx, int ny, int nz, double lam, double xi, double T,
               int transport, int mix_style, int act_model, double p_max, double tau_max=math.inf,
-              double p_nuc=0.0):
-        self.e.setup(nx, ny, nz, lam, xi, T, transport, mix_style, act_model, p_max, tau_max, p_nuc)
+              double p_nuc=0.0, int nuc_tau=0):
+        self.e.setup(nx, ny, nz, lam, xi, T, transport, mix_style, act_model, p_max, tau_max, p_nuc, nuc_tau)
 
     def add_species(self, double D, double z2, double ka):
         self.e.add_species(D, z2, ka)
@@ -87,6 +88,19 @@ cdef class Core:
         self.e.add_reaction(kind, phase, k, nr, np_, rs, rn, ps, pn, K298, dH_rx, nuc_mode, nuc_k0, nuc_W, nph, nn,
                             sph, spn, ns_, dmod, lphase, nuc_pn, aff, s_aff, r_exp, bph, bet, bpm, nb_,
                             nuc_i0, nuc_q, instant)
+
+    def set_growth(self, int j, members, double k, double power=3.0):
+        """The PREC reaction j is an end member of an ideal solid solution with the PREC reactions
+        `members` (chemistry.Growth): dN/dt = k A (beta_Tot - 1)^power, k in mol m^-2 s^-1."""
+        cdef int mm[8]
+        cdef int i, n = len(members)
+        if n <= 0 or n > 8:
+            raise ValueError("1 to 8 end members")
+        for i in range(8):
+            mm[i] = 0
+        for i in range(n):
+            mm[i] = members[i]
+        self.e.set_growth(j, mm, n, k, power)
 
     def finalize(self):
         self.e.finalize()

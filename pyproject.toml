@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hydratica-repro"
-version = "0.5.0"
+version = "0.6.0"
 description = "Independent re-implementation of HydratiCA (Bullard 2007, 2010): a kinetic cellular-automaton model of cement hydration that tracks solid phases and pore solution together"
 readme = "README.md"
 requires-python = ">=3.10"

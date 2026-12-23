@@ -1,0 +1,23 @@
+engine: auto
+C3S cluster of 481 um^3 (773 sites) on a 2-layer bed in a 51x51x37 box: w/c = 4.8, 3124 C3S interface sites, xi = 0.5, p_max = 1, T = 298.15 K
+  3146 steps, 14 s wall, 4.50 ms/step
+
+=== C3S cluster hydration, Bullard 2018 parameter set: 51x51x37, 3146 steps to 7.00 h ===
+  w/c = 5.0; lambda = 1 um, xi = 0.5, p_nuc (C-S-H, CH) = 2e-05, 1; cluster 481 um^3 in 773 sites, bed 5202 sites, cap 2601 sites; overdraft 0, lost solid cells 0, nucleation events 3
+         t  a_tot  C3S diss    C-S-H       CH  Si(CSH)     Ca   Si uM     OH    bC3S   bTot    bCH  Ca/Si     A     B   CH   (pmol: C3S dissolved, C-S-H formula units, CH; Ca, Si totals; last three: sites)
+       1 s -0.000    -0.006    0.000    0.000    0.000  14.76   62.79  26.70  0.0045   0.14   0.48    nan     0     0    0
+      10 s -0.000    -0.019    0.000    0.000    0.000  15.19  205.27  27.27  0.0169   6.09   0.50    nan     0     0    0
+      60 s -0.001    -0.060    0.016    0.000    0.047  15.71  150.14  28.22  0.0153   3.21   0.55  1.660    19    23    0
+     318 s -0.003    -0.270    0.088    0.000    0.263  18.69   82.11  33.31  0.0235   2.23   0.83  1.663    77    89    0
+    18 min -0.008    -0.607    0.201    0.000    0.604  23.57   40.64  41.42  0.0445   1.72   1.43  1.665   137   232    0
+    31 min -0.010    -0.821    0.273    0.000    0.818  26.70   28.77  46.49  0.0633   1.58   1.90  1.665   156   290    0
+    61 min -0.014    -1.096    0.365    0.000    1.095  30.74   19.81  52.97  0.0947   1.48   2.62  1.666   173   387    0
+    2.05 h -0.018    -1.405    0.468    0.000    1.404  35.28   14.10  60.13  0.1418   1.44   3.56  1.666   176   489    0
+    4.00 h -0.028    -2.213    0.737    1.848    2.210  26.81   27.40  46.67  0.0617   1.41   1.92  1.666   216   815  620
+    6.02 h -0.048    -3.796    1.264    3.975    3.793  26.64   27.39  46.41  0.0596   1.35   1.89  1.666   325  1350 1152
+    7.00 h -0.058    -4.559    1.519    4.981    4.557  26.78   26.87  46.63  0.0602   1.32   1.92  1.666   383  1618 1422
+  nuclei: C-S-H: 1 nucleation event(s) in the first minute, the product covering 42 sites at 1 min (19 C2S3H12, 23 C5S3H12); CH: 2 nuclei, the first at 175.1 min, the last 419.3 min; CH covers 1422 sites at the end
+  paper: C-S-H nucleation < 60 s, 6 um^-2; CH: 104 nuclei from ~17 min for 5 min
+  at 7.00 h: C3S dissolved 4.559 pmol in total (cluster 0.644, bed 3.913); C-S-H 1.519 pmol formula units = 4.557 pmol Si; CH 4.981 pmol; Ca/Si 1.666; volumes C-S-H 1135 um^3, CH 165 um^3; Ca 26.8 mM, Si 26.9 uM, beta_Tot 1.32, beta_C3S 0.060
+  paper at 7 h: C3S -1.326 pmol (cluster), C-S-H +1.957 pmol formula units, CH +7.950 pmol; Ca/Si 1.667; volumes 1248 and 265 um^3; Ca ~37 mM, Si ~10 uM; beta_Tot ~1.3, beta_C3S < 0.1
+  figures written to docs/figures/c3s2018_7h_*.png

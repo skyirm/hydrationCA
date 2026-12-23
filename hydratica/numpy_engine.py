@@ -66,13 +66,26 @@ BEYOND BULLARD 2007 (E3b: the parameter set of Bullard, Scherer & Thomas 2015, C
   * Permeable phases.  Phase(permeable=True) is crossed by ions: a site filled with permeable
     phases only counts as pore space for the interface rule of the other phases, so a layer of it
     never passivates the solid it covers.
-  * Integrated dissolution.  In uniform mode an affinity dissolution is NOT stepped explicitly.
-    Its rate is frozen at the affinity factor at the start of the phase, the solid goes at once
-    (growth sees the room it makes) and the solutes are released only after the precipitation
-    channels have been integrated -- during which they are a SOURCE of the limiting reactant of
-    every group they feed.  With an explicit dissolution step followed by an exact precipitation
-    step, a trace reactant (silicate) would swing between exhausted and far above its steady state
-    and the dissolution, evaluated at the exhausted state, would be much too fast.
+  * Integrated dissolution.  In uniform mode an affinity dissolution is NOT stepped explicitly.  It is
+    the SOURCE of the precipitation group that consumes its products, and its events are fixed at
+    the QUASI-STEADY composition of the step (bisection on the monotone residual, _apply_uniform):
+    the solid goes at once and the solutes are released before the growth is applied.  With an
+    explicit dissolution step followed by an exact precipitation step, a trace reactant (silicate)
+    would swing between exhausted and far above its steady state and the dissolution, evaluated at
+    the exhausted state, would be much too fast.
+  * Solid solution (E3c: Bullard & Scherer 2016, JACS 99:4137; Bullard et al. 2018, Eq. 10).  The
+    PREC reactions of the end members of an ideal solid solution carry one chemistry.Growth; their
+    common NET rate is
+        dN/dt = k A (beta_Tot - 1)^power,  beta_Tot = sum_k beta_k,  share of end member k = beta_k / beta_Tot,
+    over every site that holds any end member (a site counts once).  Uniform mode only; below
+    beta_Tot = 1 the same law dissolves the solid (our reading: the paper gives growth only).
+  * Growth limited by room (E3c).  A growth site receives precipitation events up to its CAPACITY:
+    the room of the site itself, or when it has none (packing, or the site is full) the room of the
+    neighbouring site that is not full and has the most room, whether or not it already holds the
+    phase.  In uniform mode the events are shared in equal shares capped at the capacity, what the
+    saturated sites cannot take is shared out again among the others, and what nobody can hold is NOT
+    executed: its reactants stay in solution.  Nothing is lost and a nucleus that forms in a nearly
+    full site grows into the open space next to it, not into its nearly full lateral neighbours.
 """
 import math
 import numpy as np
@@ -94,7 +107,7 @@ def _mean_power(N, nu):
 class NumPyEngine:
     def __init__(self, lam, nx, ny, nz, solutes, phases, reactions, xi, T=298.15,
                  transport="mix", mix_style="multinomial", p_max=1.0, activity="ideal",
-                 seed=0, tau_max=math.inf, p_nuc=0.0):
+                 seed=0, tau_max=math.inf, p_nuc=0.0, nuc_tau=False):
         """tau_max: absolute cap on the time step.  Operator splitting is only first-order
         accurate for a fast reversible reaction: its fixed point carries an error ~ k_fast*tau,
         so tau_max should be << 1/k_fast of the fastest homogeneous reaction.
@@ -115,6 +128,7 @@ class NumPyEngine:
         self.KeqT = [r.K(T) for r in self.rxns]
         self.transport, self.mix_style, self.p_max, self.tau_max = transport, mix_style, float(p_max), float(tau_max)
         self.p_nuc = float(p_nuc)
+        self.nuc_tau = bool(nuc_tau)   # uniform mode: the nucleation propensities bound tau as well (see step)
         self.act = Activity(activity)
         self.rng = np.random.default_rng(seed)
         dmax = self.D.max() if self.nspec else 0.0
@@ -137,6 +151,11 @@ class NumPyEngine:
                 if rd.kind == DISS and rd.phase == rp.phase and rd.products == rp.reactants:
                     self._diss_of[jp], self._paired[jd] = jd, True
                     break
+        # the interface of a phase is computed only when the phase has a reaction of its own (as core.hpp)
+        self._reactive = [False] * self.nphase
+        for r in self.rxns:
+            if r.kind in (DISS, PREC):
+                self._reactive[r.phase] = True
         # phases that ions can cross: a site filled with them is pore space for the interface rule
         self.perm = np.array([bool(getattr(p, "permeable", False)) for p in self.phases])
         # aqueous reactions kept at equilibrium (uniform mode), each as an association A + B <-> C with
@@ -163,6 +182,21 @@ class NumPyEngine:
                     raise ValueError("affinity / blocking apply to DISS reactions")
                 if r.affinity is not None and r.K298 is None:
                     raise ValueError("an affinity law needs the apparent K (Reaction.K298)")
+        # end members of a solid solution (chemistry.Growth): uniform mode only; every member a PREC
+        # reaction of the same group; _gk = k / (xi lam) = events / s per site at unit driving force
+        self._gk = [0.0] * self.nrxn
+        for j, r in enumerate(self.rxns):
+            g = getattr(r, "growth", None)
+            if g is None:
+                continue
+            if not self._uniform():
+                raise ValueError("a solid solution (Reaction.growth) is supported in uniform mode only")
+            if r.kind != PREC or not (r.K298 and r.K298 > 0.0):
+                raise ValueError("a member of a solid solution must be a PREC reaction with an equilibrium constant")
+            for m in g.members:
+                if not (0 <= m < self.nrxn) or self.rxns[m].growth is not g or self.rxns[m].kind != PREC:
+                    raise ValueError("Growth.members must list the PREC reactions of all the end members")
+            self._gk[j] = g.k298 / (self.xi * self.lam)
         self._flags()
 
     # ------------------------------------------------------------------ state
@@ -211,32 +245,52 @@ class NumPyEngine:
             Npp = self.Np[p]
             room = (~self.isfull) & (Npp < self.pack[p] * self.Nfull[p] - 1e-9)   # room for p in situ
             empty_next = ((Npp[self.nbr] == 0) & nb_free).any(axis=0)
-            self.iface.append((Npp > 0) & (empty_next | (room & pore_next)))
+            self.iface.append((Npp > 0) & (empty_next | (room & pore_next)) if self._reactive[p]
+                               else np.zeros(self.ns, dtype=bool))
 
-    def _src(self, phase):
-        """Interface sites of `phase` (see _flags) and, for each, the site that receives a
-        precipitation event: itself when it has room for the phase, otherwise a random neighbour
-        that is pore space holding none of it."""
-        if phase in self._src_cache:
-            return self._src_cache[phase]
-        Npp = self.Np[phase]
-        room = (~self.isfull) & (Npp < self.pack[phase] * self.Nfull[phase] - 1e-9)
-        idx = np.nonzero(self.iface[phase])[0]
+    def _targets(self, phase, idx):
+        """For the sites idx: the site that receives a precipitation event of `phase` and how much of
+        it fits there (its capacity) -- itself when it has room for the phase (_room), otherwise the
+        neighbouring site that is not full and has the most room for it, whether or not it already
+        holds the phase (ties at random; an empty pore site has more room than one that holds product,
+        so growth goes into open space); a site with no such neighbour is dropped.  Returns
+        (idx, src, cap).  (Only EMPTY neighbours used to be eligible: a nucleus in a full surface site
+        then handed one cell to each of its nearly full lateral neighbours once the pore site above it
+        had received its first cell, and each of them became a full-rate growth site.)"""
+        cap = self._room(phase, idx)
         src = idx.copy()
-        pick = np.nonzero(~room[idx])[0]            # no room in situ: a random empty neighbour
+        pick = np.nonzero(cap == 0)[0]            # no room in situ: the neighbour with the most room
         if pick.size:
             fx = idx[pick]
-            emp = (Npp[self.nbr[:, fx]] == 0) & (~self.isfull[self.nbr[:, fx]])   # [6, m]
-            n_ok = emp.sum(axis=0)
-            has = n_ok > 0                           # (room may have vanished within the step)
-            d = np.full(fx.size, -1, dtype=np.int64)
-            k = np.nonzero(has)[0]
-            d[k] = (emp[:, k].cumsum(axis=0) > self.rng.integers(0, n_ok[k])[None, :]).argmax(axis=0)
-            src[pick] = self.nbr[d, fx]
-            keep = src >= 0
-            idx, src = idx[keep], src[keep]
-        self._src_cache[phase] = (idx, src)
-        return idx, src
+            nb = self.nbr[:, fx]                  # [6, m]
+            rm = np.where(self.isfull[nb], 0, self._room(phase, nb))
+            best = rm.max(axis=0)
+            has = np.nonzero(best > 0)[0]
+            if has.size:
+                tie = rm[:, has] == best[has][None, :]
+                d = (tie.cumsum(axis=0) > self.rng.integers(0, tie.sum(axis=0))[None, :]).argmax(axis=0)
+                src[pick[has]] = nb[d, has]
+            cap[pick] = best
+        keep = cap > 0
+        return idx[keep], src[keep], cap[keep]
+
+    def _src(self, phase):
+        """Interface sites of `phase` (see _flags) with, for each, the site that receives a
+        precipitation event of the phase and how much fits there (_targets): (idx, src, cap)."""
+        if phase not in self._src_cache:
+            self._src_cache[phase] = self._targets(phase, np.nonzero(self.iface[phase])[0])
+        return self._src_cache[phase]
+
+    def _ss_sites(self, members):
+        """Growth sites of a solid solution (chemistry.Growth): every interface site of any of its end
+        members `members` (phases) -- a site counts once, whatever its composition -- and, for each
+        end member, the site that receives its precipitation events and how much fits there
+        (_targets).  Returns (number of sites, {phase: (idx, src, cap)})."""
+        key = ("ss", tuple(members))
+        if key not in self._src_cache:
+            idx = np.nonzero(np.any(np.stack([self.iface[ph] for ph in members]), axis=0))[0]
+            self._src_cache[key] = (int(idx.size), {ph: self._targets(ph, idx) for ph in members})
+        return self._src_cache[key]
 
     def _gamma(self):
         cmean = self.Ns.sum(axis=1) * self.xi / max(self.n_liq, 1)
@@ -277,71 +331,6 @@ class NumPyEngine:
             self._gamma()
             self._equilibrate()
         self._gamma()
-
-    def _aff_g(self, j, nb=None):
-        """Affinity factor of the dissolution j (Bullard 2015, Eq. 2) at the per-site means nb
-        (default: the current solution): 1 - exp(-((lnK - lnQ)/s)^r); a missing product gives 1
-        (infinite dilution: the plateau rate), Q >= K gives 0."""
-        r = self.rxns[j]
-        if nb is None:
-            nb = self.Ns.sum(axis=1) / max(self.n_liq, 1)
-        if any(nb[s] <= 0.0 for s in r.products):
-            return 1.0
-        lnQ = sum(nu * math.log(self.gamma[s] * self.xi * nb[s]) for s, nu in r.products.items())
-        u = (math.log(self.KeqT[j]) - lnQ) / r.affinity.s
-        return 1.0 - math.exp(-min(u, 50.0) ** r.affinity.r) if u > 0 else 0.0
-
-    def _aff_g(self, j, nb=None):
-        """Affinity factor of the dissolution j (Bullard 2015, Eq. 2) at the per-site means nb
-        (default: the current solution): 1 - exp(-((lnK - lnQ)/s)^r); a missing product gives 1
-        (infinite dilution: the plateau rate), Q >= K gives 0."""
-        r = self.rxns[j]
-        if nb is None:
-            nb = self.Ns.sum(axis=1) / max(self.n_liq, 1)
-        if any(nb[s] <= 0.0 for s in r.products):
-            return 1.0
-        lnQ = sum(nu * math.log(self.gamma[s] * self.xi * nb[s]) for s, nu in r.products.items())
-        u = (math.log(self.KeqT[j]) - lnQ) / r.affinity.s
-        return 1.0 - math.exp(-min(u, 50.0) ** r.affinity.r) if u > 0 else 0.0
-
-    def _aff_g(self, j, nb=None):
-        """Affinity factor of the dissolution j (Bullard 2015, Eq. 2) at the per-site means nb
-        (default: the current solution): 1 - exp(-((lnK - lnQ)/s)^r); a missing product gives 1
-        (infinite dilution: the plateau rate), Q >= K gives 0."""
-        r = self.rxns[j]
-        if nb is None:
-            nb = self.Ns.sum(axis=1) / max(self.n_liq, 1)
-        if any(nb[s] <= 0.0 for s in r.products):
-            return 1.0
-        lnQ = sum(nu * math.log(self.gamma[s] * self.xi * nb[s]) for s, nu in r.products.items())
-        u = (math.log(self.KeqT[j]) - lnQ) / r.affinity.s
-        return 1.0 - math.exp(-min(u, 50.0) ** r.affinity.r) if u > 0 else 0.0
-
-    def _aff_g(self, j, nb=None):
-        """Affinity factor of the dissolution j (Bullard 2015, Eq. 2) at the per-site means nb
-        (default: the current solution): 1 - exp(-((lnK - lnQ)/s)^r); a missing product gives 1
-        (infinite dilution: the plateau rate), Q >= K gives 0."""
-        r = self.rxns[j]
-        if nb is None:
-            nb = self.Ns.sum(axis=1) / max(self.n_liq, 1)
-        if any(nb[s] <= 0.0 for s in r.products):
-            return 1.0
-        lnQ = sum(nu * math.log(self.gamma[s] * self.xi * nb[s]) for s, nu in r.products.items())
-        u = (math.log(self.KeqT[j]) - lnQ) / r.affinity.s
-        return 1.0 - math.exp(-min(u, 50.0) ** r.affinity.r) if u > 0 else 0.0
-
-    def _aff_g(self, j, nb=None):
-        """Affinity factor of the dissolution j (Bullard 2015, Eq. 2) at the per-site means nb
-        (default: the current solution): 1 - exp(-((lnK - lnQ)/s)^r); a missing product gives 1
-        (infinite dilution: the plateau rate), Q >= K gives 0."""
-        r = self.rxns[j]
-        if nb is None:
-            nb = self.Ns.sum(axis=1) / max(self.n_liq, 1)
-        if any(nb[s] <= 0.0 for s in r.products):
-            return 1.0
-        lnQ = sum(nu * math.log(self.gamma[s] * self.xi * nb[s]) for s, nu in r.products.items())
-        u = (math.log(self.KeqT[j]) - lnQ) / r.affinity.s
-        return 1.0 - math.exp(-min(u, 50.0) ** r.affinity.r) if u > 0 else 0.0
 
     def _aff_g(self, j, nb=None):
         """Affinity factor of the dissolution j (Bullard 2015, Eq. 2) at the per-site means nb
@@ -509,7 +498,7 @@ class NumPyEngine:
                 if not is_nuc and self._uniform():
                     mask, rho = np.zeros(self.ns, bool), np.zeros(self.ns)     # exact allocation, no bound
                 else:
-                    idx, src = self._src(r.phase)
+                    idx, src = self._src(r.phase)[:2]
                     rho = np.zeros(self.ns)
                     f = np.full(idx.size, self.kT[j] * self.xi ** (r.order - 1) / self.lam)
                     for s, nu in r.reactants.items():
@@ -564,46 +553,51 @@ class NumPyEngine:
             passes += 1
         self.lost_solid += int(excess.sum())
 
-    def _grow(self, r, idx, src, cnt):
-        """Precipitation of cnt cells at the growth sites idx: thicken the site up to the room of the
-        whole site, the rest grows into an empty neighbour.  Reactants are paid by the totals
-        (uniform mode) or by site src (per-site modes)."""
-        fill = sum(self.Np[p] / self.Nfull[p] for p in range(self.nphase))
-        ph = r.phase
-        room = np.floor(np.maximum(0.0, np.minimum(self.pack[ph] * self.Nfull[ph] - self.Np[ph, idx],
-                                                    (1.0 - fill[idx]) * self.Nfull[ph])) + 1e-9).astype(np.int64)
-        inside = np.minimum(cnt, np.maximum(room, 0))
-        outward = cnt - inside
-        np.add.at(self.Np[ph], idx, inside)          # thicken the site itself ...
-        if (outward > 0).any():
-            # ... what does not fit grows into a neighbour that still has room for this phase (not
-            # full, below its packing fraction): the feeding site of a full site in the per-site
-            # modes, else a random such neighbour; with no room anywhere it is lost
-            sel = np.nonzero(outward > 0)[0]
-            x, n_out, tgt = idx[sel], outward[sel], src[sel].copy()
-            fill_now = sum(self.Np[p] / self.Nfull[p] for p in range(self.nphase))
+    def _room(self, phase, sites):
+        """Cells of `phase` that still fit at the sites: up to the packing fraction and the free volume
+        of the whole site."""
+        fill = sum(self.Np[p][sites] / self.Nfull[p] for p in range(self.nphase))
+        return np.floor(np.maximum(0.0, np.minimum(self.pack[phase] * self.Nfull[phase] - self.Np[phase, sites],
+                                                    (1.0 - fill) * self.Nfull[phase])) + 1e-9).astype(np.int64)
 
-            def has_room(z):
-                return (fill_now[z] < 1.0 - 1e-9) & (self.Np[ph][z] < self.pack[ph] * self.Nfull[ph] - 1e-9)
-            need = np.nonzero(~has_room(tgt))[0]
-            if need.size:
-                nb = self.nbr[:, x[need]]                              # [6, m]
-                emp = has_room(nb)
-                n_ok = emp.sum(axis=0)
-                k = np.nonzero(n_ok > 0)[0]
-                pick = np.full(need.size, -1, dtype=np.int64)
-                if k.size:
-                    d = (emp[:, k].cumsum(axis=0) > self.rng.integers(0, n_ok[k])[None, :]).argmax(axis=0)
-                    pick[k] = nb[d, k]
-                tgt[need] = pick
-            ok = tgt >= 0
-            self.lost_solid += int(n_out[~ok].sum())
-            np.add.at(self.Np[ph], tgt[ok], n_out[ok])
+    def _grow(self, r, idx, src, cnt):
+        """Precipitation of cnt cells at the growth sites idx, never more than their capacity
+        (_targets): thicken the site up to the room of the whole site; what does not fit goes to the
+        site src chosen for it (itself while it has room, else the neighbour with the most room) while
+        it has room, then to a neighbour of the site chosen with a probability proportional to
+        its room (equal rooms: the uniform random choice of Bullard 2007); what no neighbour can hold
+        is NOT executed: its reactants stay in solution (nothing is lost).  Reactants are paid for the
+        cells placed, by the totals (uniform mode) or at site src (per-site modes).  Returns the
+        number of cells placed at each site (same algorithm as core.hpp grow)."""
+        ph = r.phase
+        room = self._room(ph, idx)
+        inside = np.minimum(cnt, np.maximum(room, 0))
+        left = cnt - inside
+        np.add.at(self.Np[ph], idx, inside)          # thicken the site itself ...
+        for i in np.nonzero(left > 0)[0]:            # ... what does not fit grows outward, site by site,
+            x, s, l = int(idx[i]), int(src[i]), int(left[i])   # the rooms taken live (as core.hpp)
+            if s >= 0 and s != x:
+                put = min(l, int(self._room(ph, np.array([s]))[0]))
+                self.Np[ph, s] += put                # ... into the site chosen for it ...
+                l -= put
+            while l > 0:                             # ... then into a neighbour of the site with room,
+                nb = self.nbr[:, x]                  # chosen with a probability proportional to its room
+                rm = self._room(ph, nb)
+                tot = int(rm.sum())
+                if tot <= 0:
+                    break                            # no room anywhere: not executed
+                y = int(nb[min(int(np.searchsorted(np.cumsum(rm), self.rng.random() * tot)), 5)])
+                put = min(l, int(self._room(ph, np.array([y]))[0]))
+                self.Np[ph, y] += put
+                l -= put
+            left[i] = l
+        placed = cnt - left
         if self._uniform():                          # mean mode: solutes are settled through the totals
-            for s, nu in r.reactants.items():
-                self.Ns[s, ~self.isfull] -= float((cnt * nu).sum()) / max(self.n_liq, 1)
+            for sp, nu in r.reactants.items():
+                self.Ns[sp, ~self.isfull] -= float((placed * nu).sum()) / max(self.n_liq, 1)
         else:
-            self._pay(r, src, cnt)
+            self._pay(r, src, placed)
+        return placed
 
     def _apply(self, j, is_nuc, rho, mask, tau):
         """Explicit channel step: per-site modes every channel in turn; uniform mode only the
@@ -676,18 +670,19 @@ class NumPyEngine:
             return viol
 
         if r.kind == PREC:                            # per-site modes only
-            idx, src = self._src(r.phase)
+            idx, src, capacity = self._src(r.phase)
             sel = rho[idx] > 0
-            idx, src = idx[sel], src[sel]
+            idx, src, capacity = idx[sel], src[sel], capacity[sel]
             if idx.size == 0:
                 return False
             p = rho[idx] * tau
             fl = np.floor(p)
             cnt = (fl + (self.rng.random(idx.size) < (p - fl))).astype(np.int64)
+            cap = capacity                             # never more than the site and its target can hold
             for s, nu in r.reactants.items():
-                cap = np.floor(self.Ns[s, src] / nu).astype(np.int64)
-                viol |= bool(((cap < cnt) & (p > 1.0)).any())
-                cnt = np.minimum(cnt, cap)
+                cap = np.minimum(cap, np.floor(self.Ns[s, src] / nu).astype(np.int64))
+            viol |= bool(((cap < cnt) & (p > 1.0)).any())
+            cnt = np.minimum(cnt, cap)
             self._grow(r, idx, src, cnt)
             return viol
 
@@ -727,20 +722,38 @@ class NumPyEngine:
             n = self._stoch_round(rem[sel] * nu)
             self.Ns[sp, ~self.isfull] += n.sum() / max(self.n_liq, 1)
 
-    def _apportion(self, ev, n, r):
-        """Uniform mode: `ev` (real) growth events of reaction r over n sites as integer counts -- the
-        total is stochastically rounded (unbiased: a fraction of an event per step must not vanish),
-        capped at what the reactants allow, then shared out by the largest remainder.  Independent
-        Bernoulli draws per site would overshoot a trace inventory by a cell now and then, and clamping
-        the negative total destroyed mass; rounding the total to the nearest integer would drop every
-        step with fewer than half an event (ettringite at tau_max = 0.02 s)."""
+    def _apportion(self, ev, cap, r):
+        """Uniform mode: `ev` (real) growth events of reaction r over the growth sites, as integer
+        counts.  The total is stochastically rounded (unbiased: a fraction of an event per step must
+        not vanish; independent Bernoulli draws per site would overshoot a trace inventory by a cell
+        now and then, and rounding the total to the nearest integer would drop every step with fewer
+        than half an event -- ettringite at tau_max = 0.02 s) and capped at what the reactants allow.
+        It is shared out in equal shares (every site that holds the phase has the full rate), each
+        site taking at most `cap` (what fits there and at the site chosen to receive its
+        precipitation, _targets); what the saturated sites cannot take is shared out again among the
+        others, and what nobody can hold is not executed at all: its reactants stay in solution.
+        (The excess used to go to random neighbours with ANY room: a nucleus in a site 99.9 % full
+        handed a few cells to each nearly full lateral neighbour and turned them into growth sites --
+        a fog of CH over the whole surface -- and before that it was lost.)"""
         avail = min(float(self.Ns[s].sum()) / nu for s, nu in r.reactants.items())
-        total = int(min(math.floor(ev) + (self.rng.random() < ev - math.floor(ev)), math.floor(max(avail, 0.0))))
-        base, extra = divmod(total, n)
-        cnt = np.full(n, base, dtype=np.int64)
-        if extra:
-            cnt[self.rng.choice(n, size=extra, replace=False)] += 1
-        return cnt
+        fl = math.floor(ev)
+        total = int(min(fl + (self.rng.random() < ev - fl), math.floor(max(avail, 0.0))))
+        got = np.zeros(cap.size, dtype=np.int64)
+        for _ in range(64):                          # as core.hpp
+            act = np.nonzero(got < cap)[0]
+            if act.size == 0 or total <= 0:
+                break
+            share, extra = divmod(total, act.size)
+            inc = np.full(act.size, share, dtype=np.int64)
+            if extra:
+                inc[self.rng.choice(act.size, size=extra, replace=False)] += 1
+            inc = np.minimum(inc, cap[act] - got[act])
+            got[act] += inc
+            moved = int(inc.sum())
+            total -= moved
+            if moved == 0:
+                break
+        return got
 
     def _apply_uniform(self, tau, rn0):
         """Uniform mode, precipitation / nucleation channels (the same algorithm as
@@ -748,18 +761,26 @@ class NumPyEngine:
         consumed to exhaustion within a step -- a trace species (silicate) or a fast dissolution /
         precipitation pair (CH): tau would have to resolve seconds while the hydration runs for
         hours, and the solution would alternate between a dissolution step and a precipitation
-        step.  Every channel is therefore allocated JOINTLY, per limiting reactant, with the
-        exact solution of the first-order consumption of that reactant:
-            gross = A0 (1 - e^-x) + R tau (1 - g),   x = D / A0,   g = (1 - e^-x) / x,
-        where D is the total demand on the reactant, A0 its inventory at the start of the step and
-        R its release during the step; all demands sharing the reactant are scaled by gross / D.
-        A dissolution / precipitation pair is one net channel (a site never dissolves and
-        precipitates in the same step), so the pair relaxes to its equilibrium exactly.
-        rn0: nucleation propensity of channel j at the start of the step.
+        step.  Every channel is therefore allocated JOINTLY, per limiting reactant, by integrating
+        a small ODE over the step: exact for a demand that is first order in the reactant with a
+        constant source, monotone and stable for any order and stiffness.  A dissolution /
+        precipitation pair is one net channel (a site never dissolves and precipitates in the same
+        step), so the pair relaxes to its equilibrium exactly.  rn0: nucleation propensity of
+        channel j at the start of the step.
+
+        The demand of a precipitation channel is evaluated by exact mass action at the composition
+        where each of its other reactants has been consumed in its stoichiometric proportion to the
+        limiting reactant (see demand).  The end members of a solid solution (chemistry.Growth,
+        Bullard 2018, Eq. 10) form ONE group: their common driving force is the total saturation
+        beta_Tot = sum of the saturation indices of the end members and the share of end member k is
+        beta_k / beta_Tot; the demand is then a signed net rate (beta_Tot < 1: dissolution).  Near
+        saturation a cubic law has a demand that vanishes with an order in g that diverges; the
+        matched power law is therefore evaluated as gh = g (1 + y)^(-1/(ne - 1)), y = (ne - 1) X / g,
+        which never forms g^(1 - ne).
 
         Dissolution by an affinity law is a SOURCE of the group that consumes its products (the
-        solutes are released after the integration).  Its rate is frozen over the step, but at
-        the QUASI-STEADY composition of the step rather than at the step-start composition: the
+        solutes are released after the integration).  Its rate is frozen over the step, but at the
+        QUASI-STEADY composition of the step rather than at the step-start composition: the
         events E of the step obey E = R tau g(end of step) and are found by bisection on the
         monotone residual.  The map "step-start composition -> step-end composition" has gain
         -1.5 here (g ~ Si^-1.5 while the precipitation is first order in Si), so the step-start
@@ -770,14 +791,27 @@ class NumPyEngine:
         (growth sees the room it makes) and the solutes are released before the growth is applied."""
         rx = self.rxns
         tot0 = self.Ns.sum(axis=1).copy()             # inventory at the start of the phase
-        nbar = lambda tot: tot / max(self.n_liq, 1)
+        nbar = lambda tot: tot / max(self.n_liq, 1)   # the live count: dissolution can make sites liquid
 
-        def rho_u(j, nb):                             # precipitation propensity from cell means (Nbar^nu)
+        def rho_u(j, nb):                             # elementary precipitation propensity from cell means (Nbar^nu)
             r = rx[j]
             f = self.kT[j] * self.xi ** (r.order - 1) / self.lam
             for s, nu in r.reactants.items():
                 f *= self.gamma[s] ** nu * nb[s] ** nu
             return f
+
+        def beta_u(j, nb):                            # saturation index of a PREC reaction at cell means
+            b = 1.0
+            for s, nu in rx[j].reactants.items():
+                b *= (self.gamma[s] * self.xi * nb[s]) ** nu
+            return b / self.KeqT[j]
+
+        def demand_u(j, nb):                          # signed demand (events over the step) of a growth channel
+            r = rx[j]
+            if r.growth is None:                      # elementary: over its own growth sites
+                return rho_u(j, nb) * tau * self._src(r.phase)[0].size
+            bt = sum(beta_u(m, nb) for m in r.growth.members)       # solid solution: the whole group, before the share
+            return self._gk[j] * tau * self._ss_sites(tuple(rx[m].phase for m in r.growth.members))[0] * (bt - 1.0) ** r.growth.power
 
         # Dissolution by an affinity law: R = base rate (events / s at affinity factor 1) = k/(xi lam)
         # times the opacity factor summed over the interface sites, w = its distribution over them.
@@ -813,14 +847,20 @@ class NumPyEngine:
         for j, r in enumerate(rx):
             if r.kind != PREC:
                 continue
-            idx, src = self._src(r.phase)
-            jd = self._diss_of[j]
-            Dd = self.kT[jd] / (self.xi * self.lam) * tau * int(self.iface[r.phase].sum()) if jd >= 0 else 0.0
-            if idx.size or Dd > 0.0:
-                dems.append(dict(j=j, nuc=False, D0=rho_u(j, nbar(tot0)) * tau * idx.size,
-                                 Dl=rho_u(j, nbar(self.Ns.sum(axis=1))) * tau * idx.size, Dd=Dd, n=idx.size))
-            if r.nuc is not None:
-                nn = int(self._nuc_mask(r).sum())
+            if r.growth is not None:                  # end member of a solid solution: one growth-site set for all
+                n_ss = self._ss_sites(tuple(rx[m].phase for m in r.growth.members))[0]
+                if n_ss > 0:
+                    dems.append(dict(j=j, nuc=False, D0=demand_u(j, nbar(tot0)),
+                                     Dl=demand_u(j, nbar(self.Ns.sum(axis=1))), Dd=0.0, n=n_ss))
+            else:
+                idx = self._src(r.phase)[0]
+                jd = self._diss_of[j]
+                Dd = self.kT[jd] / (self.xi * self.lam) * tau * int(self.iface[r.phase].sum()) if jd >= 0 else 0.0
+                if idx.size or Dd > 0.0:
+                    dems.append(dict(j=j, nuc=False, D0=rho_u(j, nbar(tot0)) * tau * idx.size,
+                                     Dl=rho_u(j, nbar(self.Ns.sum(axis=1))) * tau * idx.size, Dd=Dd, n=idx.size))
+            if r.nuc is not None and rn0.get(j, 0.0) * tau * self.ns >= 1e-4:   # fewer than 1e-4 nuclei expected even if
+                nn = int(self._nuc_mask(r).sum())                      # every site were eligible: no scan, no channel
                 if nn:
                     dems.append(dict(j=j, nuc=True, D0=rn0[j] * tau * nn, Dl=rn0[j] * tau * nn, Dd=0.0, n=nn))
         tot = self.Ns.sum(axis=1)
@@ -829,14 +869,22 @@ class NumPyEngine:
             best, d["s"] = -1.0, -1
             for s, nu in r.reactants.items():
                 if tot0[s] > 0.0:
-                    x = nu * d["D0"] / tot0[s]
+                    x = nu * abs(d["D0"]) / tot0[s]   # (a net dissolution is a source: its size only)
                 elif tot[s] > 0.0:
-                    x = nu * d["Dl"] / tot[s]
+                    x = nu * abs(d["Dl"]) / tot[s]
                 else:
                     x = math.inf if d["Dl"] > 0.0 else 0.0
                 if x > best:
                     best, d["s"] = x, s
             d["x"] = best
+        for d in dems:                                # the end members of a solid solution are integrated
+            g = rx[d["j"]].growth                     # together: the limiting reactant of the most limiting one
+            if g is None or d["nuc"]:
+                continue
+            mem_ss = [e for e in dems if rx[e["j"]].growth is g]
+            top = max(mem_ss, key=lambda e: e["x"])
+            for e in mem_ss:
+                e["s"] = top["s"]
         order = sorted(range(len(dems)), key=lambda k: -dems[k]["x"])
         done = [False] * len(dems)
         for ii in order:                              # groups = limiting reactant, most limiting first
@@ -864,13 +912,32 @@ class NumPyEngine:
                 d["E"] = d["R"] * tau * self._aff_g(d["j"])
                 e0 += rx[d["j"]].products[s] * d["E"]
             A = max(float(nb[s]) * self.n_liq, 0.02 * e0, 1e-9)   # inventory, floored: an empty inventory
-            nb[s] = A / max(self.n_liq, 1)                        # with a source would else need 1e6 sub-steps;
+            nb[s] = A / max(self.n_liq, 1)                                     # with a source would else need 1e6 sub-steps;
                                                                    # the cap in _apportion keeps the books exact
             D = np.zeros(len(mem))
             for a, k in enumerate(mem):              # nucleation demands: capped at the start
                 if dems[k]["nuc"]:
                     D[a] = min(dems[k]["D0"], pn_of(k) * dems[k]["n"])
             chans = [(dems[k]["j"], rx[dems[k]["j"]], dems[k]["n"], dems[k]["nuc"]) for k in mem]
+
+            def covar(j, g, nb_g):
+                """Cell means where each reactant of the PREC reaction j has been consumed in its
+                stoichiometric proportion to s, and d ln(beta_j)/dg there."""
+                r = rx[j]
+                nu_s = float(r.reactants.get(s, 0))
+                nbk = nb_g.copy()
+                dl = 0.0
+                if nu_s > 0.0:
+                    dl = nu_s / g                           # d ln(beta_j) / dg
+                    for q, nuq in r.reactants.items():
+                        if q == s:
+                            continue
+                        ratio = nuq / nu_s
+                        nq = ratio * g * nb[s] if nb[q] <= 0.0 else nb[q] - ratio * (1.0 - g) * nb[s]
+                        nbk[q] = max(nq, 0.0)
+                        if nq > 0.0:
+                            dl += nuq * ratio * nb[s] / nq
+                return nbk, dl
 
             def demand(g):
                 """(P, dP/dg): the demand of the group on s over the step if a fraction g of it were left.
@@ -881,11 +948,14 @@ class NumPyEngine:
                 g^(sum of nu) when the reactants of a pair really track each other (CH in water: the
                 relaxation to K is exact) and first order in g when the others are abundant (silicate
                 limiting a C-S-H); taking the total order always, a C-S-H would seem to stop while
-                silicate is still there.  A nucleation channel: nu(s) times its capped demand, first order in g."""
+                silicate is still there.  The end members of a solid solution share the driving force
+                (beta_Tot - 1)^power, each with its share beta_k / beta_Tot.  A nucleation channel:
+                nu(s) times its capped demand, first order in g."""
                 P = np.zeros(len(mem))
                 P1 = np.zeros(len(mem))
                 nb_g = nb.copy()
                 nb_g[s] = nb[s] * g
+                ss = None                             # (beta_m, d ln beta_m / dg) of a solid solution, per end member
                 for a, (j, r, n_site, is_nuc) in enumerate(chans):
                     if (is_nuc and D[a] <= 0.0) or g <= 0.0:
                         continue
@@ -893,18 +963,25 @@ class NumPyEngine:
                     if is_nuc:                                     # its capped demand, first order in s
                         P[a], P1[a] = nu_s * D[a] * g, nu_s * D[a]
                         continue
-                    nbk = nb_g.copy()
-                    dlnr = nu_s / g                            # d ln(rho) / dg
-                    for q, nuq in r.reactants.items():
-                        if q == s:
-                            continue
-                        ratio = nuq / nu_s
-                        nq = ratio * g * nb[s] if nb[q] <= 0.0 else nb[q] - ratio * (1.0 - g) * nb[s]
-                        nbk[q] = max(nq, 0.0)
-                        if nq > 0.0:
-                            dlnr += nuq * ratio * nb[s] / nq
+                    if r.growth is not None:
+                        if ss is None:
+                            ss = []
+                            for m in r.growth.members:
+                                nbm, lm = covar(m, g, nb_g)
+                                ss.append((beta_u(m, nbm), lm))
+                        bt, dbt = sum(b for b, _ in ss), sum(b * l for b, l in ss)
+                        bk, lk = ss[r.growth.members.index(j)]
+                        if bt > 0.0:
+                            share = bk / bt
+                            p = r.growth.power
+                            base = nu_s * self._gk[j] * tau * n_site
+                            d1, d2 = (bt - 1.0) ** (p - 1), (bt - 1.0) ** p
+                            P[a] = base * d2 * share
+                            P1[a] = base * (p * d1 * dbt * share + d2 * (lk * share - share * dbt / bt))
+                        continue
+                    nbk, dl = covar(j, g, nb_g)
                     rho = rho_u(j, nbk) * tau * n_site
-                    P[a], P1[a] = nu_s * rho, nu_s * rho * dlnr
+                    P[a], P1[a] = nu_s * rho, nu_s * rho * dl
                 return P, P1
 
             def integrate(rel_src):
@@ -912,53 +989,76 @@ class NumPyEngine:
                 xi_k = events of channel k, Dd_k = expected dissolution of the partner of a pair (a
                 source the pair precipitates back at equilibrium), rel_src = release of s:
                     d xi_k/dt = rho_k(g),   d g/dt = -(sum_k nu_k rho_k(g) - sum_k nu_k Dd_k - rel_src) / (A tau).
-                rho_k(g) comes from demand().  At each sub-step the sum is matched by one power law
-                De g^ne (value and logarithmic slope) and the decay is solved exactly; the constant
-                sources are split symmetrically (second order), the number of sub-steps follows the
-                source strength.  A demand that is (nearly) first order in g with a constant source
-                is solved exactly, whatever the stiffness -- the trace reactant limiting a C-S-H
-                while the co-reactants are abundant, or a CH pair relaxing to K.  A 15th-order
-                ettringite precipitation at SI = 1e8, or a trace reactant exhausted within the step,
-                are single steps too."""
+                rho_k(g) comes from demand().  A demand that is (nearly) first order in g is solved
+                exactly over the whole step, source included, whatever the stiffness -- the trace
+                reactant limiting a C-S-H, a CH pair relaxing to K.  Any other demand is integrated by
+                the two-stage L-stable SDIRK scheme (gamma = 1 - 1/sqrt 2, stiffly accurate, second
+                order), each stage by Newton with the analytic slope: the relaxation of a trace reactant
+                to its quasi-steady value is then handled however large d ln P / d ln g is (a cubic
+                growth law near saturation: ~ 9 beta / (beta - 1) ~ 40).  The matched power law De g^ne
+                used before follows only the start of a sub-step and under-integrated such a demand by
+                tens of per cent, which left the steady state at a higher concentration.  The events
+                follow from the stage values of every channel, rescaled to the balance of s of the
+                sub-step; the sub-steps resolve the source-driven change (5 % of the inventory)."""
                 xi = np.zeros(len(mem))
                 if A <= 0.0:
                     return xi, 0.0
                 src = (float(nu @ Dd) + rel_src) / (A * tau)
                 P, P1 = demand(1.0)
-                linear = float(P.sum()) > 0.0 and abs(float(P1.sum()) / float(P.sum()) - 1.0) < 0.02   # g P1/P at g = 1
-                M = 1 if linear else int(min(1e6, max(8, math.ceil(20.0 * src * tau))))   # (sub-steps only when the
-                h = tau / M                                                      #  demand is not ~first order in s)
+                Pt0 = float(P.sum())
+                linear = Pt0 > 0.0 and abs(float(P1.sum()) / Pt0 - 1.0) < 0.02     # g P1/P at g = 1
+                M = 1 if linear else int(min(1e6, max(8, math.ceil(20.0 * abs(src) * tau))))
+                h = tau / M
                 g = 1.0
+                if M == 1 and Pt0 > 0.0:                           # (nearly) first order in g: exact with the
+                    ne = max(g * float(P1.sum()) / Pt0, 1.0)      # source, whatever the stiffness -- a trace
+                    De = Pt0 / g ** ne                            # reactant limiting a C-S-H, a CH pair relaxing to K
+                    x = De * h / (A * tau)                       # g(t) = g e^-x + (src/k)(1 - e^-x), k = De/(A tau),
+                    if x < 1e-4:                                 # written without g_qs = src/k: that is 1e200 (or
+                        phi = 1.0 - 0.5 * x + x * x / 6.0       # inf) for a nucleation rate just below its cliff,
+                        psi = 0.5 - x / 6.0 + x * x / 24.0      # and the overflowed form gave inf x 0 = nan
+                    else:
+                        phi = -math.expm1(-x) / x              # (1 - e^-x) / x
+                        psi = (1.0 - phi) / x                   # (x - 1 + e^-x) / x^2
+                    xi += P / (nu * g) * h * (g * phi + src * h * psi) / tau        # int g dt over the step
+                    g = g * math.exp(-x) + src * h * phi
+                    return xi, g
+                gam = 1.0 - math.sqrt(0.5)                       # SDIRK: G1 = g + gam h F(G1); g+ = G2 = g + (1-gam) h F(G1) + gam h F(G2)
+                inv = 1.0 / (A * tau)
+
+                def F(gv):                                        # the channel demands at gv, F(gv) = src - Pt / (A tau), F'
+                    P, P1 = demand(gv)
+                    return P, src - float(P.sum()) * inv, -float(P1.sum()) * inv
+
                 for _ in range(M):
-                    P, P1 = demand(g)
-                    Pt, P1t = float(P.sum()), float(P1.sum())
-                    if M == 1 and Pt > 0.0:                           # (nearly) first order in g: exact with the
-                        ne = max(g * P1t / Pt, 1.0)                  # source, whatever the stiffness -- a trace
-                        De = Pt / g ** ne                            # reactant limiting a C-S-H, a CH pair relaxing to K
-                        x = De * h / (A * tau)                       # g(t) = g e^-x + (src/k)(1 - e^-x), k = De/(A tau),
-                        if x < 1e-4:                                 # written without g_qs = src/k: that is 1e200 (or
-                            phi = 1.0 - 0.5 * x + x * x / 6.0       # inf) for a nucleation rate just below its cliff,
-                            psi = 0.5 - x / 6.0 + x * x / 24.0      # and the old form overflowed to inf x 0 = nan
-                        else:
-                            phi = -math.expm1(-x) / x              # (1 - e^-x) / x
-                            psi = (1.0 - phi) / x                   # (x - 1 + e^-x) / x^2
-                        xi += P / (nu * g) * h * (g * phi + src * h * psi) / tau        # int g dt over the step
-                        g = g * math.exp(-x) + src * h * phi
-                        continue
-                    g += 0.5 * src * h
-                    P, P1 = demand(g)                                # the demand AFTER the half-kick: its matched
-                    Pt, P1t = float(P.sum()), float(P1.sum())       # power law De g^ne is the decay of THIS sub-step
-                    if Pt > 0.0:
-                        ne = max(g * P1t / Pt, 1.0)
-                        De = Pt / g ** ne
-                        if ne > 1.0:
-                            gh = (g ** (1.0 - ne) + (ne - 1.0) * De * h / (A * tau)) ** (-1.0 / (ne - 1.0))
-                        else:
-                            gh = g * math.exp(-De * h / (A * tau))
-                        xi += (g - gh) * A / nu                       # = P / (nu g^ne) (g - gh) A / De: the events
-                        g = gh                                        # of channel k, int rho_k(g) dt / tau
-                    g += 0.5 * src * h                               # no precipitation: the source alone
-                    g = max(g, 0.0)
+                    P, f, df = F(g)
+                    G = g
+                    for _ in range(12):                           # stage 1 by Newton
+                        step = (G - g - gam * h * f) / (1.0 - gam * h * df)
+                        if G - step < 0.0:
+                            step = 0.5 * G                        # never below an empty inventory
+                        G -= step
+                        if abs(step) <= 1e-10 * max(1.0, abs(G)):
+                            break
+                        P, f, df = F(G)
+                    Pa, f, df = F(G)
+                    fa = f
+                    H = G
+                    for _ in range(12):                           # stage 2 by Newton, from the first stage
+                        step = (H - g - (1.0 - gam) * h * fa - gam * h * f) / (1.0 - gam * h * df)
+                        if H - step < 0.0:
+                            step = 0.5 * H
+                        H -= step
+                        if abs(step) <= 1e-10 * max(1.0, abs(H)):
+                            break
+                        P, f, df = F(H)
+                    Pb = F(H)[0]
+                    inc = h * ((1.0 - gam) * Pa + gam * Pb) / (nu * tau)       # int rho_k dt / tau from the stages ...
+                    got, target = float(nu @ inc), A * (src * h - (H - g))           # ... brought to the balance of the
+                    if got * target > 0.0:                                     # sub-step: s consumed = source - change
+                        inc *= target / got
+                    xi += inc
+                    g = H
                 return xi, g
 
             # Dissolution by an affinity law whose product s is the limiting reactant of this group:
@@ -985,7 +1085,13 @@ class NumPyEngine:
                                 nb_end[q] += nuq * d["E"] / max(self.n_liq, 1)
                     return lam * e_max - sum(d["R"] * tau * self._aff_g(d["j"], nb_end) for d in feed)
 
-                lo, hi = 0.0, 1.0                    # residual is increasing: <= 0 at 0, >= 0 at 1
+                # The root is near the affinity factor at the step-start composition (lam0): bracket it
+                # there.  A bisection from [0, 1] spent most of its evaluations far above the root, where
+                # the source is hundreds of times larger and the integration needs thousands of sub-steps.
+                lam0 = sum(d["R"] * tau * self._aff_g(d["j"]) for d in feed) / e_max
+                lo, hi = 0.0, min(1.0, max(8.0 * lam0, 1e-6))
+                while hi < 1.0 and residual(hi) <= 0.0:      # the bracket must straddle the root (residual
+                    lo, hi = hi, min(1.0, 8.0 * hi)          # is increasing); a non-finite value stops it
                 for _ in range(60):                  # tolerance on E itself (e_max = R tau is millions of
                     mid = 0.5 * (lo + hi)            # events over a long step: a tolerance on lambda alone
                     res = residual(mid)              # would leave thousands of events of overshoot)
@@ -1045,10 +1151,13 @@ class NumPyEngine:
                     self.Np[r.phase, xs] += 1.0
                     self.nucleation_events += int(xs.size)
                 elif d["ev"] > 0.0:                    # growth
-                    idx, src = self._src(r.phase)
+                    if r.growth is not None:           # solid solution: over the sites of ALL its end members
+                        idx, src, cap = self._ss_sites(tuple(rx[m].phase for m in r.growth.members))[1][r.phase]
+                    else:
+                        idx, src, cap = self._src(r.phase)
                     if idx.size == 0:
                         continue
-                    cnt = self._apportion(d["ev"], idx.size, r)
+                    cnt = self._apportion(d["ev"], cap, r)   # equal shares, nobody beyond its capacity
                     sel = cnt > 0
                     self._grow(r, idx[sel], src[sel], cnt[sel])
                 elif d["ev"] < 0.0:                    # net dissolution of the pair
@@ -1103,7 +1212,7 @@ class NumPyEngine:
             pn = getattr(self.rxns[j].nuc, "p_nuc", 0.0)
             return pn if pn > 0.0 else (self.p_nuc if self.p_nuc > 0.0 else self.p_max)
 
-        def limits(rhos, masks):
+        def limits(rhos, masks, after_step=False):
             """(largest propensity of the channels bounded by p_max, largest rho_nuc / p_nuc of the
             nucleation channels, step-start nucleation propensity of each channel).  The nucleation
             ratio bounds tau in the per-site modes only: the uniform mode caps the number of nuclei
@@ -1112,13 +1221,19 @@ class NumPyEngine:
             rm, ratio, rn0 = 0.0, 0.0, {}
             for (j, is_nuc), rho_, m in zip(self._channels(), rhos, masks):
                 if m.any():
+                    if after_step and uni and self.rxns[j].affinity is not None:
+                        continue        # integrated exactly within the step: its propensity may rise while
+                                        # C-S-H spreads; the next step's tau follows it (12 replays a step otherwise)
                     v = float(rho_[m].max())
                     if is_nuc:
                         rn0[j] = v
                         ratio = max(ratio, v / p_nuc_of(j))
                     else:
                         rm = max(rm, v)
-            return rm, (ratio if not uni else 0.0), rn0
+            # (nuc_tau: in uniform mode too, so that a nucleation burst is resolved in time rather than
+            # decided within one step -- its propensity is frozen over a step while it may change by
+            # orders of magnitude within one)
+            return rm, (ratio if (not uni or self.nuc_tau) else 0.0), rn0
 
         def within(lm, tau_):
             return lm[0] * tau_ <= self.p_max * (1.0 + 1e-9) and lm[1] * tau_ <= 1.0 * (1.0 + 1e-9)
@@ -1146,7 +1261,7 @@ class NumPyEngine:
             self._flags()
             self._src_cache = {}
             self._speciate()
-            post = limits(*self._all_rho())
+            post = limits(*self._all_rho(), after_step=True)
             return (not viol and within(post, tau_)), post
 
         lm = limits(*self._all_rho())

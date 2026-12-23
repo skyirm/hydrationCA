@@ -49,9 +49,11 @@ def _split(r):
 class Simulation:
     def __init__(self, lam, nx, ny, nz, solutes, phases, reactions, xi, T=298.15,
                  transport="mix", mix_style="multinomial", p_max=1.0, activity="ideal",
-                 seed=0, engine="auto", tau_max=math.inf, p_nuc=0.0):
+                 seed=0, engine="auto", tau_max=math.inf, p_nuc=0.0, nuc_tau=False):
         """p_nuc: bound on rho_nuc * tau (0: p_max) = the fraction of the eligible sites that may
-        nucleate in one step."""
+        nucleate in one step.  nuc_tau: in uniform mode the nucleation propensities bound tau as well
+        (rho_nuc tau <= p_nuc), so that a nucleation burst is resolved in time instead of being
+        decided within one step."""
         if engine == "auto":
             engine = "cpp" if HAS_CPP else "numpy"
         if engine == "cpp" and not HAS_CPP:
@@ -65,13 +67,13 @@ class Simulation:
         if engine == "numpy":
             self.core = None
             self._np = NumPyEngine(lam, nx, ny, nz, solutes, phases, reactions, xi, T, transport, mix_style,
-                                   p_max, activity, seed, tau_max, p_nuc)
+                                   p_max, activity, seed, tau_max, p_nuc, nuc_tau)
         else:
             self._np = None
             self.core = _Core(seed)
             self.core.setup(nx, ny, nz, float(lam), float(xi), float(T), 0 if transport == "mix" else 1,
                             0 if mix_style == "multinomial" else 1, _ACT[activity], float(p_max), float(tau_max),
-                            float(p_nuc))
+                            float(p_nuc), 1 if nuc_tau else 0)
             for s in solutes:
                 self.core.add_species(float(s.D), float(s.charge ** 2), float(s.kielland_a))
             for p in phases:
@@ -79,6 +81,9 @@ class Simulation:
                                     1 if getattr(p, "permeable", False) else 0)
             for r in reactions:
                 self.core.add_reaction(int(r.kind), int(r.phase), float(r.k(T)), *_split(r))
+            for j, r in enumerate(reactions):
+                if getattr(r, "growth", None) is not None:       # end member of a solid solution
+                    self.core.set_growth(j, list(r.growth.members), float(r.growth.k298), float(r.growth.power))
             self.core.finalize()
 
     # ------------------------------------------------------------------ state
@@ -175,14 +180,16 @@ class Simulation:
     def run(self, t_end, sample_every=1, max_steps=None, snapshot_times=()):
         """Advance to t_end; returns dict(t, totals[nsamp, nspec], solid[nsamp, nphase], n_liq[nsamp],
         n_iface, tau, nuc, snaps={t: Np[nphase, ns] at the first step past each requested time})."""
-        T, TOT, SOL, NL, NIF, TAU, NUC, SNAPS = [], [], [], [], [], [], [], {}
+        T, TOT, SOL, SITES, NL, NIF, TAU, NUC, SNAPS = [], [], [], [], [], [], [], [], {}
         pending = sorted(snapshot_times)
 
         def rec():
             T.append(self.t)
             TOT.append(self.Ns.sum(axis=1).copy() if self.core is None else self.core.get_totals())
-            SOL.append(self.Np.sum(axis=1).copy() if self.core is None
+            Np = self.Np
+            SOL.append(Np.sum(axis=1).copy() if self.core is None
                         else [self.core.solid_total(p) for p in range(self.nphase)])
+            SITES.append((Np > 0).sum(axis=1).tolist())
             NL.append(self.n_liq)
             NIF.append([self.n_interface(p) for p in range(self.nphase)])
             TAU.append(self._np.tau if self.core is None else self.core.tau)
@@ -204,6 +211,7 @@ class Simulation:
             SNAPS[pending.pop(0)] = self.Np.copy()
         return {"t": np.asarray(T), "totals": np.asarray(TOT, dtype=float).reshape(len(T), self.nspec),
                 "solid": np.asarray(SOL, dtype=float).reshape(len(T), self.nphase),
+                "sites": np.asarray(SITES, dtype=np.int64).reshape(len(T), self.nphase),
                 "n_liq": np.asarray(NL, dtype=np.int64),
                 "n_iface": np.asarray(NIF, dtype=np.int64).reshape(len(T), self.nphase),
                 "tau": np.asarray(TAU, dtype=float), "nuc": np.asarray(NUC, dtype=np.int64),
