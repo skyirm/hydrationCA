@@ -13,7 +13,9 @@ HydratiCA 的独立复现与扩展。HydratiCA 是 Bullard（NIST / Texas A&M）
 | 2007 年论文算例 1/3/5/6 全部对上；算例 7（成核）定性复现；2010 年 CH/纯水 100³ 算例速率偏差 ≤ 0.5%、平衡偏差 ≈ 0.5%（络合的算子分裂误差，来源明确）；2010 年钙矾石平衡与热力学参考差 ≤ 0.01 mmol/L、与 GEMS 差 ≤ 0.05 mmol/L；**C₃S 水化（Bullard 2008 机理，50³，3 h，83 s）：Ca 平台 22 mM、Si 痕量、诱导→加速→完成的 α(t)，Ca/Si 1.5**；**C₃S 水化（Bullard 2015 参数集，25 h，12 s）：α(10 h) = 0.096、α(24 h) = 0.212（论文读图 ~0.10、~0.21），速率峰 0.0124 h⁻¹ 在 4.8 h（论文 0.0124 h⁻¹，5–5.7 h）**；**C₃S 颗粒团水化（Bullard 2018 参数集，51×51×37，7 h，14 s）：C-S-H 1.4–2.1 pmol（论文 1.957）、CH 5.0–7.7（7.950）、Ca/Si 1.666（1.667），C-S-H 铺满表面时 β_Tot 1.22（论文 ~1.3）** | 真实水泥浆体演示（论文 2010 第 3.4 节）；2008 机理的诱导期与时间尺度（本项目 ~2 h 到 α = 0.9；论文同几何的 Fig. 10 为诱导期 ~100 min、α(10 h) ≈ 0.27——减慢项的函数形式从未发表）；2015 参数集的 CH 成核时刻（本项目 0.48 h，论文 ~1.6 h）、加速期（2–6 h 的 α 偏高 0.008–0.017）与产物组成（只有 C-S-H(I)）；2018 参数集的第一分钟与前 40 min（只形成 1 个 C-S-H 晶核而论文铺满表面；Ca 40 min 28–29 mmol/L，论文 37；CH ~150–180 min 成核，论文 17 min） |
 | NumPy 参考引擎 + C++/Cython 内核（同语义，交叉一致）；`pip install -e .`；94 项回归测试 | 逐格点模式 100³ 每步 27 ms，待优化（mean 模式 C₃S 50³ 每步 51 ms，但只需 ~1600 步；2015 算例 0.11 ms/步，25 h 12 s；2018 算例 9.6 万格点 4.5–7 ms/步） |
 
-详细结果与路线图见 [docs/PROGRESS.md](docs/PROGRESS.md)。关键参数在 Bullard 各篇论文中的出处（2008–2018 逐篇核对）见 [docs/精读报告/04](docs/精读报告/04_HydratiCA_关键参数来源_Bullard2008-2018.md)。
+详细结果与路线图见 [docs/PROGRESS.md](docs/PROGRESS.md)。关键参数在 Bullard 各篇论文中的出处（2008–2018 逐篇核对）见 [docs/精读报告/04](docs/精读报告/04_HydratiCA_关键参数来源_Bullard2008-2018.md)。**第一次接触本项目：先读 [docs/技术文档.md](docs/技术文档.md)**——从零讲起，解释程序每一步在算什么、为什么这样算、怎样验证，不需要水泥化学或数值计算的背景。
+
+![机理图：格子里的固相、孔隙溶液和每个时间步里的四件事](docs/figures/schematic_1_lattice.png)
 
 ![C₃S 水化：中心切片随时间的变化](docs/figures/c3s_50_slice.png)
 
@@ -35,6 +37,7 @@ hydratica/            代码包
   plotting.py                   格点相图（中心切片 / 表面投影）与历史图
 tests/                pytest 回归测试（94 项）
 docs/
+  技术文档.md         从零讲起的计算方法说明（格子、cell、速率、时间步、ODE 积分、验证），带机理图
   ARCHITECTURE.md     架构设计、数据模型、时间步算法、与论文的差异、扩展路线 E1–E8
   PROGRESS.md         进度、验证结果、技术债、换机恢复指南
   文献索引.md          论文清单（Zotero key、DOI、本地 PDF）
@@ -64,6 +67,7 @@ python -m hydratica.ch_case_2010     # 100³，三个温度，约 8 分钟
 
 ## 文档
 
+- [docs/技术文档.md](docs/技术文档.md) — **从这里开始**：给不了解本项目的人的计算方法详解（带机理图）
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 设计与扩展路线
 - [docs/PROGRESS.md](docs/PROGRESS.md) — 进度与换机恢复
 - [docs/文献索引.md](docs/文献索引.md) — 文献

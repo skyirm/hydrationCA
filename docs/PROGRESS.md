@@ -35,6 +35,7 @@ HydratiCA 的核心算法（溶解/沉淀/均相反应 + 成核 + 完全混合/�
 - [x] **关键参数来源核对**（2026-12-23）：Bullard 2008、2010×2、2015、2016、2018 逐篇核对 → `docs/精读报告/04`；量级核对脚本 `hydratica/param_check_2015_2018.py`
 - [x] **E3b 2015 参数集的 C₃S 算例**（2026-12-23）：引擎新增亲和律、遮挡律、CNT 成核、瞬态水相平衡、可渗透相；亲和律溶解在该步的准稳态组成上积分（残差二分），沉淀需求按化学计量协变、一级需求带源解析解，生长事件无偏分配；`c3s_case_2015.py`；测试 70 项通过（`test_affinity_2015`）
 - [x] **E3c 2018 参数集的 C₃S 算例**（2026-12-24）：引擎新增理想固溶体 `chemistry.Growth`（立方生长律、端元份额、同一积分组）、两级 L 稳定 SDIRK 积分器、受空间限制的生长（容量、最空邻居、放不下不执行）、`Simulation(nuc_tau=True)`；修复同组通道重复消耗与过时的 n_liq 两处回归；性能：2015 算例 25 h 从 174 s 到 12 s；`c3s_case_2018.py`；测试 94 项通过（`test_solid_solution_2018`、`test_growth_room`）
+- [x] **技术文档**（2026-12-24）：`docs/技术文档.md`——面向不了解本项目的读者，从格点、cell、速率讲到时间步、ODE 积分、验证与差异；四张示意图由 `docs/draw_schematics.py` 生成（机理图、界面规则与沉淀去向、速率律与时间尺度、时间步流程）
 
 ## 3. 验证结果
 
@@ -208,6 +209,7 @@ mmol/L。格点 vs fsolve 最大差 0.008（目标 ≤ 0.05）；vs GEMS 0.043�
 | 文件 | 内容 |
 |---|---|
 | `README.md` | 项目入口 |
+| `docs/技术文档.md` | **入门读物**：给不了解本项目的读者的计算方法详解（格点与 cell、速率、界面规则、时间步、ODE 积分、验证、与论文的差异、局限），带四张示意图；图由 `docs/draw_schematics.py` 生成 |
 | `docs/ARCHITECTURE.md` | 架构设计、数据模型、时间步算法、与论文的差异、扩展路线 |
 | `docs/PROGRESS.md` | 本文 |
 | `docs/文献索引.md` | 论文清单（Zotero key、DOI、本地 PDF） |
@@ -228,4 +230,4 @@ mmol/L。格点 vs fsolve 最大差 0.008（目标 ≤ 0.05）；vs GEMS 0.043�
 | `tests/test_solid_solution_2018.py`、`test_growth_room.py` | E3c 测试：固溶体与立方生长律、nuc_tau、受空间限制的生长、2018 算例的两引擎对照 |
 | `hydratica/cpp/core.hpp` | C++ 内核（与 `numpy_engine.py` 同语义） |
 | `docs/results/` | 100³、算例 7、钙矾石、C₃S 算例（2008/2015/2018）的运行输出 |
-| `docs/figures/` | C₃S 水化的切片/表面/历史图（`c3s_50_*`、`c3s_quick_*`、`c3s2015_*`、`c3s2018_*`） |
+| `docs/figures/` | C₃S 水化的切片/表面/历史图（`c3s_50_*`、`c3s_quick_*`、`c3s2015_*`、`c3s2018_*`）；技术文档的示意图 `schematic_1_lattice.png`（机理图）、`schematic_2_rules.png`、`schematic_3_rates.png`、`schematic_4_timestep.png` |
