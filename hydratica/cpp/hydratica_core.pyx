@@ -16,7 +16,11 @@ cdef extern from "core.hpp" namespace "hydratica":
         Engine(unsigned long long seed) except +
         void setup(int, int, int, double, double, double, int, int, int, double, double, double, int)
         void add_species(double, double, double)
-        void add_phase(double, double, int)
+        void add_phase(double, double, int, double)
+        int set_reservoir(int, const unsigned char*, const double*) except +
+        void clear_reservoir(int)
+        int diffuse_field(int, double, double*) except +
+        int diff_its, diff_hops
         void add_reaction(int, int, double, int, int, int*, int*, int*, int*, double, double, int, double, double, int*, int, int*, double*, int, double, int, double, int, double, double, int*, double*, double*, int, double, double, int)
         void set_growth(int, int*, int, double, double) except +
         void finalize() except +
@@ -53,8 +57,8 @@ cdef class Core:
     def add_species(self, double D, double z2, double ka):
         self.e.add_species(D, z2, ka)
 
-    def add_phase(self, double nfull, double pack=1.0, int permeable=0):
-        self.e.add_phase(nfull, pack, permeable)
+    def add_phase(self, double nfull, double pack=1.0, int permeable=0, double transport_factor=1.0):
+        self.e.add_phase(nfull, pack, permeable, transport_factor)
 
     def add_reaction(self, int kind, int phase, double k, rspec, rnu, pspec, pnu,
                      double K298=0.0, double dH_rx=0.0, int nuc_mode=0, double nuc_k0=0.0, double nuc_W=0.0,
@@ -117,6 +121,8 @@ cdef class Core:
         return arr
 
     def set_Ns(self, const double[:, ::1] a):
+        if a.shape[0] != self.e.nspec or a.shape[1] != self.e.ns:
+            raise ValueError(f"Ns must have shape (nspec, ns) = ({self.e.nspec}, {self.e.ns})")
         cdef int s, x
         for s in range(self.e.nspec):
             for x in range(self.e.ns):
@@ -134,6 +140,8 @@ cdef class Core:
         return arr
 
     def set_Np(self, const double[:, ::1] a):
+        if a.shape[0] != self.e.nphase or a.shape[1] != self.e.ns:
+            raise ValueError(f"Np must have shape (nphase, ns) = ({self.e.nphase}, {self.e.ns})")
         cdef int p, x
         for p in range(self.e.nphase):
             for x in range(self.e.ns):
@@ -142,6 +150,37 @@ cdef class Core:
 
     def get_totals(self):
         return np.array([self.e.totals[i] for i in range(self.e.nspec)], dtype=np.float64)
+
+    # ---------------------------------------------------------------- diffusion transport
+    def set_reservoir(self, int s, mask, cells):
+        """Reservoir (Dirichlet) sites for species s (transport="diffuse"): held at cells[x] cells at
+        the sites where mask[x] is set (full sites are ignored).  Arrays of length ns."""
+        m = np.ascontiguousarray(mask, dtype=np.uint8).ravel()
+        v = np.ascontiguousarray(cells, dtype=np.float64).ravel()
+        cdef const unsigned char[::1] mv = m
+        cdef const double[::1] vv = v
+        return self.e.set_reservoir(s, &mv[0], &vv[0])
+
+    def clear_reservoir(self, int s):
+        self.e.clear_reservoir(s)
+
+    def diffuse_field(self, int s, double tau):
+        """Mean field of species s after a time tau of diffusion from the current state, before the
+        resampling (one backward-Euler step of the lattice diffusion equation)."""
+        out = np.empty(self.e.ns)
+        cdef double[::1] o = out
+        self.e.diffuse_field(s, tau, &o[0])
+        return out
+
+    @property
+    def diff_its(self):
+        """Conjugate-gradient iterations of the last diffusion step (0: explicit hops were used)."""
+        return self.e.diff_its
+
+    @property
+    def diff_hops(self):
+        """Sub-cycled hops of the last diffusion step (0: the implicit step was used)."""
+        return self.e.diff_hops
 
     # ---------------------------------------------------------------- run
     def step(self, double t_end):

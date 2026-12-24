@@ -101,8 +101,9 @@ class Engine {
     nuc_tau = nuc_tau_;
   }
   void add_species(double d, double z, double a) { D.push_back(d); z2.push_back(z); ka.push_back(a); }
-  void add_phase(double nfull, double pack = 1.0, int permeable = 0) {
+  void add_phase(double nfull, double pack = 1.0, int permeable = 0, double tfac = 1.0) {
     Nfull.push_back(nfull); Npack.push_back(pack); perm.push_back(permeable ? 1.0 : 0.0);
+    sig.push_back(tfac);
   }
   void add_reaction(int kind, int phase, double k, int nr, int np, const int* rspec, const int* rnu,
                     const int* pspec, const int* pnu, double K298, double dH_rx, int nuc_mode, double nuc_k0,
@@ -157,6 +158,8 @@ class Engine {
           nbt[4 * ns + x] = (int32_t)((size_t(i) * ny + j) * nz + (k + 1) % nz);
           nbt[5 * ns + x] = (int32_t)((size_t(i) * ny + j) * nz + (k + nz - 1) % nz);
         }
+    resm.assign(nspec, std::vector<char>(ns, 0));
+    resN.assign(nspec, std::vector<double>(ns, 0.0));
     double dmax = 0.0;
     for (double d : D) dmax = std::max(dmax, d);
     tau_t = (transport == 1 && dmax > 0.0) ? lam * lam / (6.0 * dmax) : std::numeric_limits<double>::infinity();
@@ -305,6 +308,25 @@ class Engine {
         ifc[x] = f;
       }
     }
+    // transport factor of every site (diffusion transport): 1 minus the volume fractions of the
+    // phases it holds, each weighted with (1 - sigma); per bond the harmonic mean of its two sites
+    bool low = false;
+    for (double v : sig) low = low || v < 1.0;
+    if (low) {
+      if (facv.size() != (size_t)ns) { facv.assign(ns, 1.0); hcond.assign((size_t)6 * ns, 0.0); }
+      std::fill(facv.begin(), facv.end(), 1.0);
+      for (int p = 0; p < nphase; ++p)
+        if (sig[p] < 1.0) {
+          const double w = 1.0 - sig[p];
+          for (int x = 0; x < ns; ++x) facv[x] -= Np[(size_t)p * ns + x] / Nfull[p] * w;
+        }
+      for (int x = 0; x < ns; ++x) facv[x] = std::max(facv[x], 0.0);
+      for (int d = 0; d < 6; ++d)
+        for (int x = 0; x < ns; ++x) {
+          const double fx = facv[x], fy = facv[nb(x, d)], sum = fx + fy;
+          hcond[(size_t)d * ns + x] = sum > 0.0 ? 2.0 * fx * fy / sum : 0.0;
+        }
+    }
     flags_clean = true;
   }
   void update_totals() {
@@ -433,6 +455,212 @@ class Engine {
   void materialize() {                 // refresh per-site arrays for output (mix modes only)
     update_flags();
     if (transport == 0) { update_cmean(); layout(); }
+  }
+
+  // ---------------------------------------------------------------- implicit diffusion (transport == 2)
+  // transport="diffuse": Fickian diffusion over the step without the random-walk restriction
+  // tau <= lam^2/(6 D) (same algorithm as numpy_engine._diffuse).  Per species:
+  //   * reservoir sites (set_reservoir) get their fixed value;
+  //   * cells sitting in a site that has become full leave for a liquid neighbour, as a hop would
+  //     take them;
+  //   * few hops per cell (6 tau D f_max / lam^2 <= hop_max, no reservoir): the explicit hops of the
+  //     random walk, sub-cycled -- the exact stochastic dynamics, at no cost in step number;
+  //   * otherwise one backward-Euler step of the lattice diffusion equation on the liquid sites
+  //         (c_new - c) / tau = D / lam^2 * sum_y h_xy (c_new,y - c_new,x),
+  //     no flux through full sites, reservoir sites held (Dirichlet), h_xy the harmonic mean of the
+  //     transport factors of the two sites, solved by Jacobi-preconditioned conjugate gradients (no
+  //     step restriction; first order in time); the mean field is then resampled by a multinomial
+  //     draw, so that the counts stay integers and the total is conserved up to the unbiased rounding.
+  //   Accuracy and fluctuations of the implicit branch (ARCHITECTURE.md, section 6): backward Euler is
+  //   first order in time -- a mode of rate u = D |mu| / lam^2 decays by 1/(1 + u tau) per step instead
+  //   of exp(-u tau), so keep u tau <~ 0.3 for the largest scale of interest, i.e. tau <~ 0.3 L^2/(pi^2 D);
+  //   beyond that the step is stable but leaves 1/(1 + u tau) of the mode.  The resampling injects
+  //   noise at all scales; for modes slower than the step (u tau << 1) it accumulates to
+  //   1/(1 - d^2) times the single-step level, d = 1/(1 + u tau) -- negligible per site in three
+  //   dimensions with more than ~ 20 sites per direction, significant in small 1D/2D systems.
+  std::vector<double> sig, facv, hcond;      // transport factor per phase, per site; bond factor [6*ns]
+  std::vector<std::vector<char>> resm;       // reservoir (Dirichlet) sites per species ...
+  std::vector<std::vector<double>> resN;     // ... and their fixed cell counts
+  std::vector<double> dv_c, dv_b, dv_x, dv_r, dv_z, dv_p, dv_q, dv_diag, dv_g, dv_out;   // scratch
+  std::vector<char> dv_u;                    // unknowns of the linear system: liquid and not reservoir
+  int diff_its = 0, diff_hops = 0;           // diagnostics of the last step
+  static constexpr double hop_max = 6.0;
+
+  // reservoir sites of species s: mask[x] and the cell count cells[x] held there (full sites are
+  // ignored); replaces the reservoir the species had.  Call after finalize().
+  int set_reservoir(int s, const unsigned char* mask, const double* cells) {
+    if (s < 0 || s >= nspec) throw std::invalid_argument("set_reservoir: no such species");
+    if ((int)resm.size() != nspec) throw std::invalid_argument("set_reservoir: call finalize() first");
+    std::fill(resm[s].begin(), resm[s].end(), 0);
+    std::fill(resN[s].begin(), resN[s].end(), 0.0);
+    int n = 0;
+    for (int x = 0; x < ns; ++x)
+      if (mask[x] && !isfull[x]) { resm[s][x] = 1; resN[s][x] = cells[x]; Ns[(size_t)s * ns + x] = cells[x]; ++n; }
+    return n;
+  }
+  void clear_reservoir(int s) {
+    if (s >= 0 && s < (int)resm.size()) std::fill(resm[s].begin(), resm[s].end(), 0);
+  }
+
+  // conductance of every bond [6*ns] for the coefficient a = tau D / lam^2: a times the harmonic
+  // mean of the transport factors of the two sites; 0 to a full site or to the site itself
+  void bond(double a) {
+    if (dv_g.size() != (size_t)6 * ns) dv_g.assign((size_t)6 * ns, 0.0);
+    for (int d = 0; d < 6; ++d)
+      for (int x = 0; x < ns; ++x) {
+        const int y = nb(x, d);
+        dv_g[(size_t)d * ns + x] = (isfull[x] || isfull[y] || y == x) ? 0.0
+                                      : a * (hcond.empty() ? 1.0 : hcond[(size_t)d * ns + x]);
+      }
+  }
+
+  // one hop of every cell of species s: each cell moves at most once, to one of the 6 neighbours
+  // with the bond probabilities a * h (the sequential conditional draw of walk()); a move into a
+  // full site is rejected and the cell stays
+  void hop(int s, double a) {
+    bond(a);
+    double* av = S(s, 0);
+    std::fill(buf.begin(), buf.end(), 0.0);
+    for (int x = 0; x < ns; ++x) {
+      long rem = (long)std::llround(av[x]);
+      if (rem <= 0) { av[x] = 0.0; continue; }
+      double used = 0.0;
+      for (int d = 0; d < 6 && rem > 0; ++d) {
+        const double g = dv_g[(size_t)d * ns + x];
+        const double rest = 1.0 - used;
+        const long nd = (g > 0.0 && rest > 0.0) ? binom(rem, g / rest) : 0;
+        rem -= nd;
+        used += g;
+        if (nd > 0) {
+          int y = nb(x, d);
+          if (!isfull[y]) buf[y] += (double)nd; else rem += nd;   // rejected moves stay
+        }
+      }
+      av[x] = (double)rem;
+    }
+    for (int x = 0; x < ns; ++x) av[x] += buf[x];
+  }
+
+  // mean cell count of species s at every site after a time tau of diffusion from the current
+  // state, as the transport step computes it before the resampling: one backward-Euler step of the
+  // lattice diffusion equation (see above) on the liquid sites that are not reservoirs, solved by
+  // Jacobi-preconditioned conjugate gradients; returns the number of iterations.  Full sites are 0
+  // in the result, reservoir sites their fixed value.  Nothing is modified.
+  int diffuse_field(int s, double tau, double* out) {
+    if (dv_c.size() != (size_t)ns) {
+      dv_c.assign(ns, 0.0); dv_b.assign(ns, 0.0); dv_x.assign(ns, 0.0); dv_r.assign(ns, 0.0); dv_z.assign(ns, 0.0);
+      dv_p.assign(ns, 0.0); dv_q.assign(ns, 0.0); dv_diag.assign(ns, 0.0); dv_u.assign(ns, 0);
+    }
+    const double* c0 = &Ns[(size_t)s * ns];
+    for (int x = 0; x < ns; ++x) {
+      const bool res = resm[s][x] != 0 && !isfull[x];
+      dv_c[x] = res ? resN[s][x] : (isfull[x] ? 0.0 : c0[x]);
+      dv_u[x] = (!isfull[x] && !res) ? 1 : 0;
+    }
+    int its = 0;
+    const bool solve = D[s] > 0.0 && tau > 0.0;      // otherwise the state is returned unchanged
+    if (solve) {
+      bond(tau * D[s] / (lam * lam));
+      for (int x = 0; x < ns; ++x) {                  // (I - L) x = c, the reservoir neighbours to the rhs
+        double gs = 0.0, b = 0.0;
+        for (int d = 0; d < 6; ++d) {
+          const double g = dv_g[(size_t)d * ns + x];
+          gs += g;
+          const int y = nb(x, d);
+          if (!dv_u[y] && !isfull[y]) b += g * dv_c[y];
+        }
+        dv_diag[x] = 1.0 + gs;
+        dv_b[x] = dv_u[x] ? dv_c[x] + b : 0.0;
+      }
+      auto apply = [&](const double* v, double* q) {  // (I - L) v, v = 0 outside the unknowns
+        for (int x = 0; x < ns; ++x) {
+          if (!dv_u[x]) { q[x] = 0.0; continue; }
+          double acc = dv_diag[x] * v[x];
+          for (int d = 0; d < 6; ++d) acc -= dv_g[(size_t)d * ns + x] * v[nb(x, d)];
+          q[x] = acc;
+        }
+      };
+      for (int x = 0; x < ns; ++x) dv_x[x] = dv_u[x] ? dv_b[x] / dv_diag[x] : 0.0;
+      apply(dv_x.data(), dv_q.data());
+      double bn = 0.0, rz = 0.0;
+      for (int x = 0; x < ns; ++x) { dv_r[x] = dv_b[x] - dv_q[x]; bn += dv_b[x] * dv_b[x]; }
+      bn = std::sqrt(bn);
+      if (bn > 0.0) {
+        for (int x = 0; x < ns; ++x) { dv_z[x] = dv_r[x] / dv_diag[x]; dv_p[x] = dv_z[x]; rz += dv_r[x] * dv_z[x]; }
+        for (its = 1; its <= 20000; ++its) {
+          apply(dv_p.data(), dv_q.data());
+          double pq = 0.0;
+          for (int x = 0; x < ns; ++x) pq += dv_p[x] * dv_q[x];
+          if (!(pq > 0.0)) break;
+          const double alpha = rz / pq;
+          double rr = 0.0;
+          for (int x = 0; x < ns; ++x) {
+            dv_x[x] += alpha * dv_p[x];
+            dv_r[x] -= alpha * dv_q[x];
+            rr += dv_r[x] * dv_r[x];
+          }
+          if (std::sqrt(rr) <= 1e-10 * bn) break;
+          double rzn = 0.0;
+          for (int x = 0; x < ns; ++x) { dv_z[x] = dv_r[x] / dv_diag[x]; rzn += dv_r[x] * dv_z[x]; }
+          for (int x = 0; x < ns; ++x) dv_p[x] = dv_z[x] + (rzn / rz) * dv_p[x];
+          rz = rzn;
+        }
+      }
+      if (its > diff_its) diff_its = its;
+    }
+    for (int x = 0; x < ns; ++x) out[x] = (solve && dv_u[x]) ? std::max(dv_x[x], 0.0) : dv_c[x];
+    return its;
+  }
+
+  // the transport step of transport="diffuse" (see the comment above)
+  void diffuse(double tau_) {
+    diff_its = diff_hops = 0;
+    if (dv_out.size() != (size_t)ns) dv_out.assign(ns, 0.0);
+    for (int s = 0; s < nspec; ++s) {
+      if (D[s] <= 0.0 || !(tau_ > 0.0)) continue;
+      double* av = S(s, 0);
+      int nres = 0;
+      for (int x = 0; x < ns; ++x)
+        if (resm[s][x] && !isfull[x]) { av[x] = resN[s][x]; ++nres; }
+      for (int x = 0; x < ns; ++x) {                 // cells in a site that is now full leave it
+        if (!isfull[x] || av[x] < 0.5) continue;
+        long R = (long)std::llround(av[x]);
+        int liq[6], L = 0;
+        for (int d = 0; d < 6; ++d) { int y = nb(x, d); if (!isfull[y]) liq[L++] = y; }
+        if (L == 0 || R <= 0) continue;
+        av[x] = 0.0;
+        for (int k = 0; k < L; ++k) { long n = (k == L - 1) ? R : binom(R, 1.0 / L); av[liq[k]] += (double)n; R -= n; }
+      }
+      const double a0 = tau_ * D[s] / (lam * lam);
+      double fmax = 1.0;
+      if (!hcond.empty()) for (int x = 0; x < ns; ++x) if (!isfull[x]) fmax = std::max(fmax, facv[x]);
+      if (nres == 0 && 6.0 * a0 * fmax <= hop_max) {
+        int m = (int)std::ceil(6.0 * a0 * fmax);
+        if (m < 1) m = 1;
+        for (int k = 0; k < m; ++k) hop(s, a0 / m);
+        diff_hops = std::max(diff_hops, m);
+        continue;
+      }
+      diffuse_field(s, tau_, dv_out.data());
+      double tot = 0.0;                               // multinomial resampling of the mean field
+      for (int x = 0; x < ns; ++x) if (dv_u[x]) tot += dv_out[x];
+      const double fl = std::floor(tot);
+      long R = (long)fl + (unif(rng) < tot - fl ? 1 : 0);
+      std::fill(av, av + ns, 0.0);
+      for (int x = 0; x < ns; ++x) if (resm[s][x] && !isfull[x]) av[x] = resN[s][x];
+      if (R > 0 && tot > 0.0) {
+        int last = -1;
+        for (int x = ns - 1; x >= 0; --x) if (dv_u[x]) { last = x; break; }
+        double pre = tot;
+        for (int x = 0; x <= last; ++x) {
+          if (!dv_u[x]) continue;
+          const long cnt = (x == last || pre <= 0.0) ? R : binom(R, std::min(dv_out[x] / pre, 1.0));
+          av[x] = (double)cnt;
+          R -= cnt;
+          pre -= dv_out[x];
+        }
+      }
+    }
   }
 
   void walk() {
@@ -1495,7 +1723,8 @@ class Engine {
       }
       tau = tau_;                                     // walk() uses tau
       if (transport == 1) walk();
-      if (again || transport == 1) {                 // flags, mean concentrations and activities belong to
+      else if (transport == 2) diffuse(tau_);
+      if (again || transport != 0) {                 // flags, mean concentrations and activities belong to
         update_flags();                               // the restored state, not to the previous attempt (the
         if (uni) update_cmean(); else update_totals();   // first attempt starts from the state of the step)
       }

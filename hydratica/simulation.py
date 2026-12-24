@@ -6,6 +6,10 @@
     sim.set_concentration(0, c)     # mol m^-3, uniform over the liquid sites
     hist = sim.run(t_end, sample_every=1)
 
+transport: "mix" (instantaneous complete mixing), "walk" (the random walk, tau <= lam^2/(6 D)) or
+"diffuse" (implicit diffusion without that step limit: Phase(transport_factor=...), reservoir sites
+sim.fix_concentration(s, mask, c), the solved field sim.diffuse_field(s, tau)).
+
 engine="auto" uses the C++/Cython kernel when it has been built (python -m hydratica.cpp.build),
 otherwise the NumPy reference engine.  Both implement the same step, so results must agree
 up to the random streams.
@@ -50,7 +54,10 @@ class Simulation:
     def __init__(self, lam, nx, ny, nz, solutes, phases, reactions, xi, T=298.15,
                  transport="mix", mix_style="multinomial", p_max=1.0, activity="ideal",
                  seed=0, engine="auto", tau_max=math.inf, p_nuc=0.0, nuc_tau=False):
-        """p_nuc: bound on rho_nuc * tau (0: p_max) = the fraction of the eligible sites that may
+        """transport: "mix" (instantaneous complete mixing), "walk" (random walk, one hop per
+        step: tau <= lam^2/(6 D)) or "diffuse" (Fickian diffusion by an implicit step, no step
+        restriction; per-phase Phase.transport_factor; reservoir sites: fix_concentration).
+        p_nuc: bound on rho_nuc * tau (0: p_max) = the fraction of the eligible sites that may
         nucleate in one step.  nuc_tau: in uniform mode the nucleation propensities bound tau as well
         (rho_nuc tau <= p_nuc), so that a nucleation burst is resolved in time instead of being
         decided within one step."""
@@ -58,12 +65,17 @@ class Simulation:
             engine = "cpp" if HAS_CPP else "numpy"
         if engine == "cpp" and not HAS_CPP:
             raise RuntimeError(f"C++ kernel not available: {CPP_ERROR!r}. Run: python -m hydratica.cpp.build")
+        if transport not in ("mix", "walk", "diffuse"):
+            raise ValueError("transport must be mix, walk or diffuse")
+        if transport == "diffuse" and mix_style != "multinomial":
+            raise ValueError('transport="diffuse" keeps integer cells per site: use mix_style="multinomial"')
         self.backend = engine
         self.lam, self.nx, self.ny, self.nz = float(lam), nx, ny, nz
         self.ns, self.nspec, self.nphase = nx * ny * nz, len(solutes), len(phases)
         self.xi = float(xi)
         self.Nfull = np.array([max(1, int(round(1.0 / (xi * p.molar_volume)))) for p in phases], dtype=np.int64)
         self.phases, self.solutes = list(phases), list(solutes)
+        self.transport, self.mix_style = transport, mix_style
         if engine == "numpy":
             self.core = None
             self._np = NumPyEngine(lam, nx, ny, nz, solutes, phases, reactions, xi, T, transport, mix_style,
@@ -71,14 +83,14 @@ class Simulation:
         else:
             self._np = None
             self.core = _Core(seed)
-            self.core.setup(nx, ny, nz, float(lam), float(xi), float(T), 0 if transport == "mix" else 1,
+            self.core.setup(nx, ny, nz, float(lam), float(xi), float(T), {"mix": 0, "walk": 1, "diffuse": 2}[transport],
                             0 if mix_style == "multinomial" else 1, _ACT[activity], float(p_max), float(tau_max),
                             float(p_nuc), 1 if nuc_tau else 0)
             for s in solutes:
                 self.core.add_species(float(s.D), float(s.charge ** 2), float(s.kielland_a))
             for p in phases:
                 self.core.add_phase(float(max(1, int(round(1.0 / (xi * p.molar_volume))))), float(getattr(p, "packing", 1.0)),
-                                    1 if getattr(p, "permeable", False) else 0)
+                                    1 if getattr(p, "permeable", False) else 0, float(getattr(p, "transport_factor", 1.0)))
             for r in reactions:
                 self.core.add_reaction(int(r.kind), int(r.phase), float(r.k(T)), *_split(r))
             for j, r in enumerate(reactions):
@@ -175,6 +187,44 @@ class Simulation:
         idx = np.arange(self.ns).reshape(self.nx, self.ny, self.nz)
         nbr = np.stack([np.roll(idx, sh, ax).ravel() for ax in range(3) for sh in (1, -1)])
         return int(((Np > 0) & (Np[nbr] == 0).any(axis=0)).sum())
+
+    # ------------------------------------------------------------------ diffusion transport
+    def fix_concentration(self, s, mask, c):
+        """transport="diffuse": reservoir (Dirichlet) sites.  Species s is held at the concentration
+        c (mol m^-3; a scalar or an array broadcastable to `mask`) at the sites of `mask` (bool, any
+        shape; full sites are ignored) through every transport step.  Replaces the reservoir the
+        species had.  Returns the number of reservoir sites."""
+        mask = np.asarray(mask, dtype=bool)
+        if self.core is None:
+            return self._np.fix_concentration(s, mask, c)
+        cells = np.zeros(self.ns)
+        cells[mask.ravel()] = (np.broadcast_to(np.asarray(c, dtype=float), mask.shape).ravel() / self.xi)[mask.ravel()]
+        return self.core.set_reservoir(s, mask, cells)
+
+    def release_concentration(self, s):
+        """No reservoir sites for species s."""
+        if self.core is None:
+            self._np.release_concentration(s)
+        else:
+            self.core.clear_reservoir(s)
+
+    def diffuse_field(self, s, tau):
+        """transport="diffuse": the mean field of species s after a time tau of diffusion from the
+        current state, before the resampling (one backward-Euler step of the lattice diffusion
+        equation; numpy_engine.diffuse_field)."""
+        if self.core is None:
+            return self._np.diffuse_field(s, tau)
+        return self.core.diffuse_field(s, tau)
+
+    @property
+    def diff_its(self):
+        """Conjugate-gradient iterations of the last diffusion step (0: explicit hops were used)."""
+        return self._np.diff_its if self.core is None else self.core.diff_its
+
+    @property
+    def diff_hops(self):
+        """Sub-cycled hops of the last diffusion step (0: the implicit step was used)."""
+        return self._np.diff_hops if self.core is None else self.core.diff_hops
 
     # ------------------------------------------------------------------ run
     def run(self, t_end, sample_every=1, max_steps=None, snapshot_times=()):

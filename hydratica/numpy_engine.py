@@ -6,6 +6,14 @@ One time step (operator splitting, synchronous update):
      p = rho * tau;  cnt = floor(p) + Bernoulli(p - floor(p))  events are executed
      (the "m-times" rule of the paper, so p may exceed 1).
 
+TRANSPORT.  transport="mix": instantaneous complete mixing over the liquid sites (mix_style
+"mean": one concentration; "multinomial": Poisson layout).  transport="walk": the paper's random
+walk, one hop per step (tau <= lambda^2 / (6 D)).  transport="diffuse": Fickian diffusion without
+that step restriction -- one implicit (backward Euler) step of the lattice diffusion equation,
+solved by conjugate gradients, the explicit hops sub-cycled when they are cheap; per-phase
+transport factors, reservoir sites, a multinomial resampling (see _diffuse for its accuracy and
+its fluctuations).
+
 A CHANNEL is a reaction, or the nucleation channel of a PREC reaction (Eqs. 18-19) that
 carries a Nucleation object.  Propensities (p per unit tau), c = xi * N:
   HOMO  rho = k xi^(n-1)              prod_i gamma_i^nu_i (N_i)_nu          (n = order)
@@ -113,7 +121,9 @@ class NumPyEngine:
         so tau_max should be << 1/k_fast of the fastest homogeneous reaction.
         p_nuc: bound on rho_nuc * tau (0: p_max) -- the fraction of eligible sites that may
         nucleate per step."""
-        assert transport in ("mix", "walk") and mix_style in ("multinomial", "mean")
+        assert transport in ("mix", "walk", "diffuse") and mix_style in ("multinomial", "mean")
+        if transport == "diffuse" and mix_style != "multinomial":
+            raise ValueError('transport="diffuse" keeps integer cells per site: use mix_style="multinomial"')
         self.lam = float(lam)
         self.nx, self.ny, self.nz, self.ns = nx, ny, nz, nx * ny * nz
         self.solutes, self.phases, self.rxns = list(solutes), list(phases), list(reactions)
@@ -121,6 +131,7 @@ class NumPyEngine:
         self.xi, self.T = float(xi), float(T)
         self.Nfull = np.array([max(1, int(round(1.0 / (xi * p.molar_volume)))) for p in self.phases], dtype=np.int64)
         self.pack = np.array([getattr(p, "packing", 1.0) for p in self.phases], dtype=float)
+        self.sig = np.array([getattr(p, "transport_factor", 1.0) for p in self.phases], dtype=float)
         self.D = np.array([s.D for s in self.solutes], dtype=float)
         self.z2 = [s.charge ** 2 for s in self.solutes]
         self.ka = [s.kielland_a for s in self.solutes]
@@ -137,6 +148,12 @@ class NumPyEngine:
         self.nbr = np.stack([np.roll(idx, s, a).ravel() for a in range(3) for s in (1, -1)])  # [6, ns], periodic
         self.Ns = np.zeros((self.nspec, self.ns))
         self.Np = np.zeros((self.nphase, self.ns))
+        # transport="diffuse": reservoir (Dirichlet) sites per species with their fixed cell count, the
+        # transport factor of every site (None: 1 everywhere) and the diagnostics of the last step
+        self.res = np.zeros((self.nspec, self.ns), dtype=bool)
+        self.res_N = np.zeros((self.nspec, self.ns))
+        self.fac = None
+        self.diff_its, self.diff_hops = 0, 0
         self.t, self.nsteps, self.tau, self.rho_max, self.n_liq = 0.0, 0, 0.0, 0.0, 0
         self.rho_nuc = 0.0
         self.overdraft, self.nucleation_events, self.lost_solid = 0, 0, 0
@@ -247,6 +264,7 @@ class NumPyEngine:
             empty_next = ((Npp[self.nbr] == 0) & nb_free).any(axis=0)
             self.iface.append((Npp > 0) & (empty_next | (room & pore_next)) if self._reactive[p]
                                else np.zeros(self.ns, dtype=bool))
+        self._site_factor()
 
     def _targets(self, phase, idx):
         """For the sites idx: the site that receives a precipitation event of `phase` and how much of
@@ -429,6 +447,180 @@ class NumPyEngine:
                 stay += np.where(ok, 0, nd)
                 out += np.bincount(tgt, weights=np.where(ok, nd, 0), minlength=self.ns)
             self.Ns[s] = stay + out
+
+    # ------------------------------------------------------------------ diffusion (transport="diffuse")
+    HOP_MAX = 6.0      # sub-cycled explicit hops per species and step (6 tau D f_max / lambda^2); beyond: the implicit step
+
+    def fix_concentration(self, s, mask, c):
+        """Reservoir (Dirichlet) sites of species s: held at the concentration c (mol m^-3; a scalar or
+        an array broadcastable to `mask`) at the sites of `mask` (bool, any shape; full sites are
+        ignored) through every transport step.  Replaces the reservoir the species had.  Returns the
+        number of reservoir sites."""
+        mask = np.asarray(mask, dtype=bool)
+        m = mask.ravel() & ~self.isfull
+        val = np.broadcast_to(np.asarray(c, dtype=float), mask.shape).ravel()
+        self.res[s] = m
+        self.res_N[s] = 0.0
+        self.res_N[s, m] = val[m] / self.xi
+        self.Ns[s, m] = val[m] / self.xi
+        return int(m.sum())
+
+    def release_concentration(self, s):
+        """No reservoir sites for species s."""
+        self.res[s] = False
+
+    def _site_factor(self):
+        """Transport factor of every site: 1 minus the volume fractions of the phases it holds, each
+        weighted with (1 - sigma) -- a site full of a phase with sigma = 0.01 has the factor 0.01, a
+        site half full of it 0.505.  None when every phase has sigma = 1 (the factor is 1 everywhere)."""
+        low = [p for p in range(self.nphase) if self.sig[p] < 1.0]
+        if not low:
+            self.fac = None
+            return
+        self.fac = np.maximum(1.0 - sum(self.Np[p] / self.Nfull[p] * (1.0 - self.sig[p]) for p in low), 0.0)
+
+    def _bond(self, a):
+        """Conductance of every bond [6, ns]: a times the harmonic mean of the transport factors of
+        its two sites (phases in series: the flux across a sharp interface is limited by the slower
+        side; with sigma = 0.01 next to water 0.0198, where an arithmetic mean would give 0.505);
+        0 for a bond to a full site."""
+        if self.fac is None:
+            g = np.full((6, self.ns), a)
+        else:
+            fx, fy = self.fac[None, :], self.fac[self.nbr]
+            g = np.where(fx + fy > 0.0, 2.0 * fx * fy / np.maximum(fx + fy, 1e-300), 0.0) * a
+        g[:, self.isfull] = 0.0
+        g[self.isfull[self.nbr]] = 0.0                    # elementwise on [6, ns]: only the bond to the full site
+        g[self.nbr == np.arange(self.ns)[None, :]] = 0.0          # a bond of a site to itself (lattice size 1)
+        return g
+
+    def diffuse_field(self, s, tau):
+        """Mean cell count of species s at every site after a time tau of diffusion from the current
+        state, as the transport step computes it before resampling: one backward-Euler step of the
+        lattice diffusion equation on the liquid sites that are not reservoirs,
+            (c_new - c) / tau = D / lambda^2 * sum_y h_xy (c_new,y - c_new,x),
+        no flux through full sites, reservoir sites held at their fixed value (Dirichlet).  The
+        symmetric positive-definite system is solved by Jacobi-preconditioned conjugate gradients
+        (iterations in self.diff_its).  Full sites are 0 in the result (the transport step releases
+        their cells to liquid neighbours first, see _diffuse), reservoir sites their fixed value.
+        Nothing is modified."""
+        c = np.array(self.Ns[s], dtype=float)
+        liq = ~self.isfull
+        res = self.res[s] & liq
+        c[res] = self.res_N[s, res]
+        if self.D[s] <= 0.0 or not tau > 0.0:
+            return np.where(liq, c, 0.0)
+        g = self._bond(tau * self.D[s] / self.lam ** 2)
+        u = liq & ~res
+        cres = np.where(res, c, 0.0)            # the known values of the reservoir sites
+        gsum = g.sum(axis=0)
+        b = np.where(u, c + (cres[self.nbr] * g).sum(axis=0), 0.0)   # (I - L) x = c, Dirichlet part to the rhs
+        diag = np.where(u, 1.0 + gsum, 1.0)
+
+        def apply(v):
+            return np.where(u, (1.0 + gsum) * v - (v[self.nbr] * g).sum(axis=0), 0.0)   # (I - L) v, v = 0 outside u
+
+        x = np.where(u, b / diag, 0.0)
+        r = b - apply(x)
+        bn = math.sqrt(float((b * b).sum()))
+        its = 0
+        if bn > 0.0:
+            z = r / diag
+            p = z.copy()
+            rz = float((r * z).sum())
+            for its in range(1, 20001):
+                q = apply(p)
+                pq = float((p * q).sum())
+                if not pq > 0.0:
+                    break
+                alpha = rz / pq
+                x += alpha * p
+                r -= alpha * q
+                if math.sqrt(float((r * r).sum())) <= 1e-10 * bn:
+                    break
+                z = r / diag
+                rz_new = float((r * z).sum())
+                p = z + (rz_new / rz) * p
+                rz = rz_new
+        self.diff_its = max(self.diff_its, its)
+        return np.where(u, np.maximum(x, 0.0), np.where(res, c, 0.0))
+
+    def _hop(self, s, a):
+        """One hop of every cell of species s: each cell moves at most once, to one of the 6
+        neighbours with the bond probabilities g = a * h (_bond).  Per site, the number of cells
+        leaving in each direction in turn is drawn as a binomial, conditional on not having moved
+        yet (the sequential conditional draw of _walk; the same as the C++ kernel) -- the cost
+        scales with the number of sites, not of cells.  Bonds into full sites have g = 0: no cell
+        enters one, and none gets a second draw."""
+        g = self._bond(a)
+        stay = np.rint(self.Ns[s]).astype(np.int64)
+        out = np.zeros(self.ns)
+        used = np.zeros(self.ns)
+        for d in range(6):
+            rest = 1.0 - used
+            p = np.divide(g[d], rest, out=np.zeros_like(rest), where=rest > 0.0)
+            nd = self.rng.binomial(stay, np.minimum(p, 1.0))
+            stay -= nd
+            used += g[d]
+            out += np.bincount(self.nbr[d], weights=nd, minlength=self.ns)      # g = 0 into a full site: nothing to reject
+        self.Ns[s] = stay + out
+
+    def _diffuse(self, tau):
+        """Transport step of transport="diffuse": Fickian diffusion over tau without the step
+        restriction of the random walk (tau <= lambda^2 / (6 D)).  Per species:
+        * reservoir sites get their fixed value;
+        * cells sitting in a site that has become full leave for a liquid neighbour, as a hop would
+          take them;
+        * few hops per cell (6 tau D f_max / lambda^2 <= HOP_MAX, no reservoir; f_max the largest
+          transport factor of a liquid site): the explicit hops of the random walk, sub-cycled --
+          the exact stochastic dynamics, at no cost in step number;
+        * otherwise one implicit step of the diffusion equation (diffuse_field), and the mean field
+          is resampled by a multinomial draw over the sites: cell counts stay integers and the total
+          is conserved up to the unbiased rounding.
+        Accuracy and fluctuations of the implicit branch (ARCHITECTURE.md, section 6):
+        * backward Euler is first order in time: a mode of rate u = D |mu| / lambda^2 decays by
+          1 /(1 + u tau) per step instead of exp(-u tau); keep u tau <~ 0.3 for the largest scale of
+          interest (< 4 % per-step error), i.e. tau <~ 0.3 L^2 /(pi^2 D) -- far beyond the walk limit
+          lambda^2 /(6 D), but still a bound.  For u tau >> 1 the step is stable and positive but
+          leaves 1 /(1 + u tau) of the mode instead of ~ 0;
+        * the resampling draws fresh Poisson counts at EVERY site, i.e. injects noise at all scales,
+          where the random walk only renews the fluctuations within the diffusion length
+          sqrt(2 D tau) of the step.  A mode slower than the step (u tau << 1) barely damps it, and
+          its variance accumulates to 1 /(1 - d^2) times the single-step level, d = 1 /(1 + u tau).
+          Per site the excess is (mean count / N) sum_k 1 /(1 - d_k^2): negligible in three
+          dimensions with more than ~ 20 sites per direction (~ 1 % in the paper's section 3.1),
+          significant in small 1D or 2D systems (tests/test_diffusion.py)."""
+        self.diff_its, self.diff_hops = 0, 0
+        for s in range(self.nspec):
+            if self.D[s] <= 0.0 or not tau > 0.0:
+                continue
+            liq = ~self.isfull
+            res = self.res[s] & liq
+            self.Ns[s, res] = self.res_N[s, res]
+            for x in np.nonzero(self.isfull & (self.Ns[s] > 0.5))[0]:
+                nb = self.nbr[:, x]
+                nb = nb[~self.isfull[nb]]
+                n = int(round(float(self.Ns[s, x])))
+                if nb.size == 0 or n <= 0:
+                    continue
+                self.Ns[s, x] = 0.0
+                np.add.at(self.Ns[s], nb, self.rng.multinomial(n, np.full(nb.size, 1.0 / nb.size)))
+            a0 = tau * self.D[s] / self.lam ** 2
+            fmax = 1.0 if self.fac is None else float(self.fac[liq].max()) if liq.any() else 1.0
+            if not res.any() and 6.0 * a0 * fmax <= self.HOP_MAX:
+                m = max(1, int(math.ceil(6.0 * a0 * fmax)))
+                for _ in range(m):
+                    self._hop(s, a0 / m)
+                self.diff_hops = max(self.diff_hops, m)
+                continue
+            x = self.diffuse_field(s, tau)
+            u = liq & ~res
+            tot = float(x[u].sum())
+            n = int(math.floor(tot) + (self.rng.random() < tot - math.floor(tot)))
+            self.Ns[s] = 0.0
+            self.Ns[s, res] = self.res_N[s, res]
+            if n > 0:
+                self.Ns[s, u] = self.rng.multinomial(n, x[u] / tot)
 
     # ------------------------------------------------------------------ propensities
     def _nuc_mask(self, r):
@@ -1248,6 +1440,8 @@ class NumPyEngine:
             restore(saved)
             if self.transport == "walk":
                 self._walk(tau_)
+            elif self.transport == "diffuse":
+                self._diffuse(tau_)
             self._speciate()
             rhos, masks = self._all_rho()
             lm = limits(rhos, masks)

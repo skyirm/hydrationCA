@@ -27,7 +27,7 @@ HOMO, DISS, PREC = 0, 1, 2
 class Solute:
     name: str
     charge: int = 0
-    D: float = 0.0            # tracer diffusivity, m^2 s^-1 (only used by random-walk transport)
+    D: float = 0.0            # tracer diffusivity, m^2 s^-1 (used by the random-walk and diffusion transport)
     kielland_a: float = 3.0   # ion-size parameter (Angstrom) for extended Debye-Hueckel
 
 
@@ -42,6 +42,11 @@ class Phase:
                               # is completely filled with permeable phases counts as pore space for the
                               # interface rule of the OTHER phases: a layer of it never passivates the
                               # solid it covers (Bullard 2015: "the product layer remains permeable")
+    transport_factor: float = 1.0   # sigma/sigma_0: diffusivity of ions within this phase relative to
+                              # bulk water (Bullard 2008 Table I: C-S-H 0.01; 2015: 0.01 / 0.05; 2018:
+                              # 0.7; dense C3S and CH 0).  Used by transport="diffuse": a site's factor is
+                              # the volume-weighted mean over what it holds, and the conductance of a bond
+                              # is the harmonic mean of its two sites' factors (phases in series)
 
 
 @dataclass
