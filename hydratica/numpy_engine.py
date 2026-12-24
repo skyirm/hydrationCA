@@ -409,20 +409,26 @@ class NumPyEngine:
                 self.Ns[s, liq] = self.rng.multinomial(int(round(tot)), np.full(liq.size, 1.0 / liq.size))
 
     def _walk(self, tau):
+        """The paper's random walk (Eq. 1): in a step every cell makes at most one hop, to each of
+        its 6 neighbours with probability p = tau D / lam^2 (6p <= 1, Eq. 20).  Per site, the
+        numbers leaving in each direction in turn are drawn as binomials from the cells that have
+        not moved yet (the sequential conditional draw; the same as the C++ kernel, and the cost
+        scales with the number of sites, not of cells).  A hop into a full site is rejected: the
+        cell stays and can still be drawn for a later direction."""
         for s in range(self.nspec):
             if self.D[s] <= 0:
                 continue
-            N = np.rint(self.Ns[s]).astype(np.int64)
-            pos = np.repeat(np.arange(self.ns, dtype=np.int64), N)
-            if pos.size == 0:
-                continue
             p = tau * self.D[s] / self.lam ** 2           # per direction; 6p <= 1 by Eq. 20
-            for d in range(6):                             # sequential conditional draw of the direction
-                mv = self.rng.random(pos.size) < p / (1.0 - d * p)
-                tgt = self.nbr[d, pos[mv]]
-                tgt = tgt[~self.isfull[tgt]]               # moves into full-solid sites are rejected
-                pos = np.concatenate([pos[~mv], tgt])
-            self.Ns[s] = np.bincount(pos, minlength=self.ns).astype(np.float64)
+            stay = np.rint(self.Ns[s]).astype(np.int64)
+            out = np.zeros(self.ns)
+            for d in range(6):
+                nd = self.rng.binomial(stay, min(p / (1.0 - d * p), 1.0))
+                stay -= nd
+                tgt = self.nbr[d]
+                ok = ~self.isfull[tgt]                    # moves into full-solid sites are rejected
+                stay += np.where(ok, 0, nd)
+                out += np.bincount(tgt, weights=np.where(ok, nd, 0), minlength=self.ns)
+            self.Ns[s] = stay + out
 
     # ------------------------------------------------------------------ propensities
     def _nuc_mask(self, r):
