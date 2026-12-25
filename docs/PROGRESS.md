@@ -1,10 +1,10 @@
 # 进度记录
 
-> 最后更新：2026-12-24（分支 `implicit-diffusion`：L1 隐式扩散已实现，尚未并入 `main`）。换机继续开发时先读本文 §7，再看 `ARCHITECTURE.md`。
+> 最后更新：2026-12-25（分支 `implicit-diffusion`：L1 隐式扩散已实现，尚未并入 `main`；随机游走的修复已先行并入 `main`）。换机继续开发时先读本文 §7，再看 `ARCHITECTURE.md`。
 
 ## 0. 一句话状态
 
-HydratiCA 的核心算法（溶解/沉淀/均相反应 + 成核 + 完全混合/随机游走）已在 NumPy 与 C++/Cython 两个引擎上独立实现，并通过 2007 年论文算例 1/3/5/6、算例 7 的定性检验、2010 年 CH/纯水 100³ 算例与钙矾石平衡算例的验证；E3 多固相产物与 C₃S 水化（Bullard 2008 机理）已跑通（50³、3 h，83 s）：Ca 平台 22 mM、诱导→加速→完成的 α(t) 形态、微结构图；mean 模式的沉淀/成核通道改为 ODE 积分以消除刚性。**文献核对（`docs/精读报告/04`）**：2008 未给的 ξ、τ 在所有 HydratiCA 论文中都没给；作者 2015 年起改用有完整参数表的亲和律 + 遮挡律 + CNT 成核。**E3b（2015 参数集）已跑通**：6³ 立方在 810 格点的盒内、25 h、109.3k 步、12 s；α(10 h) = 0.096、α(24 h) = 0.212 与论文读图一致（~0.10、~0.21），速率峰 0.0124 h⁻¹ 在 4.8 h（论文 0.0124 h⁻¹，5–5.7 h）。**E3c（2018 参数集：C-S-H 理想固溶体 + 立方生长律 + CNT 成核）已跑通**：51×51×37 的颗粒团算例，7 h、3146 步、14 s；7 h 的 C-S-H 1.43–2.11 pmol（论文 1.957）、CH 4.95–7.70（7.950）、Ca/Si 1.666，C-S-H 铺满表面时 β_Tot 1.22（论文 ~1.3）；**未复现**论文的第一分钟与前 40 min（晶核数、Ca 的上升、CH 成核时刻）。**L1 隐式扩散（分支 `implicit-diffusion`，2026-12-24）已实现**：`transport="diffuse"`——后向欧拉 + 共轭梯度，不再受随机游走的步长限制 λ²/(6D)，带固相传递因子与水库格点，两引擎逐点一致；以 2007 年论文 §3.1（Fig. 1）的理想剖面验收（τ = 5 ms 时与级数解的最大差 0.8–1.4 mmol/L，其中求解器自身 0.5）。同一分支修复了 NumPy 随机游走的两个 bug（C++ 内核一直是对的）。测试：`main` 94 项，本分支 138 项。真实水泥化学（C₂S/C₃A/C₄AF/石膏）、热力学数据库导入尚未实现。
+HydratiCA 的核心算法（溶解/沉淀/均相反应 + 成核 + 完全混合/随机游走）已在 NumPy 与 C++/Cython 两个引擎上独立实现，并通过 2007 年论文算例 1/3/5/6、算例 7 的定性检验、2010 年 CH/纯水 100³ 算例与钙矾石平衡算例的验证；E3 多固相产物与 C₃S 水化（Bullard 2008 机理）已跑通（50³、3 h，83 s）：Ca 平台 22 mM、诱导→加速→完成的 α(t) 形态、微结构图；mean 模式的沉淀/成核通道改为 ODE 积分以消除刚性。**文献核对（`docs/精读报告/04`）**：2008 未给的 ξ、τ 在所有 HydratiCA 论文中都没给；作者 2015 年起改用有完整参数表的亲和律 + 遮挡律 + CNT 成核。**E3b（2015 参数集）已跑通**：6³ 立方在 810 格点的盒内、25 h、109.3k 步、12 s；α(10 h) = 0.096、α(24 h) = 0.212 与论文读图一致（~0.10、~0.21），速率峰 0.0124 h⁻¹ 在 4.8 h（论文 0.0124 h⁻¹，5–5.7 h）。**E3c（2018 参数集：C-S-H 理想固溶体 + 立方生长律 + CNT 成核）已跑通**：51×51×37 的颗粒团算例，7 h、3146 步、14 s；7 h 的 C-S-H 1.43–2.11 pmol（论文 1.957）、CH 4.95–7.70（7.950）、Ca/Si 1.666，C-S-H 铺满表面时 β_Tot 1.22（论文 ~1.3）；**未复现**论文的第一分钟与前 40 min（晶核数、Ca 的上升、CH 成核时刻）。**L1 隐式扩散（分支 `implicit-diffusion`，2026-12-24）已实现**：`transport="diffuse"`——后向欧拉 + 共轭梯度，不再受随机游走的步长限制 λ²/(6D)，带固相传递因子与水库格点，两引擎逐点一致；以 2007 年论文 §3.1（Fig. 1）的理想剖面验收（τ = 5 ms 时与级数解的最大差 0.8–1.4 mmol/L，其中求解器自身 0.5）。NumPy 随机游走的两个 bug 已修复并先行并入 `main`（C++ 内核一直是对的）。测试：`main` 100 项，本分支 138 项。真实水泥化学（C₂S/C₃A/C₄AF/石膏）、热力学数据库导入尚未实现。
 
 ## 1. 开发环境（本机，供对照）
 
@@ -36,7 +36,8 @@ HydratiCA 的核心算法（溶解/沉淀/均相反应 + 成核 + 完全混合/�
 - [x] **E3b 2015 参数集的 C₃S 算例**（2026-12-23）：引擎新增亲和律、遮挡律、CNT 成核、瞬态水相平衡、可渗透相；亲和律溶解在该步的准稳态组成上积分（残差二分），沉淀需求按化学计量协变、一级需求带源解析解，生长事件无偏分配；`c3s_case_2015.py`；测试 70 项通过（`test_affinity_2015`）
 - [x] **E3c 2018 参数集的 C₃S 算例**（2026-12-24）：引擎新增理想固溶体 `chemistry.Growth`（立方生长律、端元份额、同一积分组）、两级 L 稳定 SDIRK 积分器、受空间限制的生长（容量、最空邻居、放不下不执行）、`Simulation(nuc_tau=True)`；修复同组通道重复消耗与过时的 n_liq 两处回归；性能：2015 算例 25 h 从 174 s 到 12 s；`c3s_case_2018.py`；测试 94 项通过（`test_solid_solution_2018`、`test_growth_room`）
 - [x] **技术文档**（2026-12-24）：`docs/技术文档.md`——面向不了解本项目的读者，从格点、cell、速率讲到时间步、ODE 积分、验证与差异；四张示意图由 `docs/draw_schematics.py` 生成（机理图、界面规则与沉淀去向、速率律与时间尺度、时间步流程）
-- [x] **L1 隐式扩散**（2026-12-24，分支 `implicit-diffusion`）：`transport="diffuse"`——`Phase.transport_factor`、`Simulation.fix_concentration`、`diffuse_field`；后向欧拉 + Jacobi 预条件共轭梯度、格点传递因子与调和平均的键、显式/隐式混合规则、保持总数的多项式重采样，两引擎同步；`verify_2007.py` 新增论文 §3.1；`tests/test_diffusion.py` 38 项、`tests/test_walk.py` 6 项；同时修复 NumPy 随机游走的两个 bug（丢 cell、重复抽取）
+- [x] **L1 隐式扩散**（2026-12-24，分支 `implicit-diffusion`）：`transport="diffuse"`——`Phase.transport_factor`、`Simulation.fix_concentration`、`diffuse_field`；后向欧拉 + Jacobi 预条件共轭梯度、格点传递因子与调和平均的键、显式/隐式混合规则、保持总数的多项式重采样，两引擎同步；`verify_2007.py` 新增论文 §3.1；`tests/test_diffusion.py` 38 项
+- [x] **NumPy 随机游走修复**（2026-12-25，已先行并入 `main`）：`_walk` 改为与 C++ 相同的按格点条件二项抽样——每 cell 每步至多一跳，移入满格点的 cell 留下而不是消失，开销随格点数而不是 cell 数增长；`tests/test_walk.py` 6 项
 
 ## 3. 验证结果
 
@@ -185,7 +186,7 @@ mmol/L。格点 vs fsolve 最大差 0.008（目标 ≤ 0.05）；vs GEMS 0.043�
 | T22 | 隐式扩散（L1）的后向欧拉是一阶的：速率为 u 的模式每步衰减 1/(1 + uτ) 而不是 e^(−uτ)；步长超过所关心尺度的扩散时间后只是"欠松弛"（§3.1 的格子里每毫秒步长带来 0.1 mmol/L 的偏差） | 大步长下盒子尺度的梯度消得太慢 | τ ≲ 0.3 L²/(π²D)（每步误差 < 4%）；超过盒子的扩散时间 L²/D 时用完全混合（`ARCHITECTURE.md` §6 第 25 条） |
 | T23 | 隐式支路每步整体重采样，在所有尺度重新注入泊松噪声；慢模式上累积到单步的 1/(1 − d²) 倍（64 格点的环上实测为 walk 自身涨落的 ~8 倍） | 小的 1D/2D 体系里涨落偏大；三维、每方向多于 ~20 个格点时可忽略（§3.1 算例 ~1%） | 需要时改成扩散长度以内的块内重采样或成对交换（`ARCHITECTURE.md` §6 第 26 条）；`test_resampling_noise_at_scales_above_the_step_is_known` 量化现状 |
 | T24 | L1 只能配逐格点的显式反应；C₃S 的 2015 / 2018 化学（瞬态水相平衡、固溶体生长律、亲和律的步内积分）只在 mean 模式 | 带空间梯度的 C₃S 算例还做不了 | L3 局部均值模式（`ARCHITECTURE.md` §7），等有目标算例再做 |
-| T25 ✅ | NumPy 的 `_walk` 有两个 bug（`main` 上即有）：抽中移入满格点的 cell 被丢弃；已移动的 cell 被放回待抽池，每 cell 一步平均跳 2.45 次且全部再向 +z 跳一步 | 只影响 NumPy 引擎的随机游走；文档里的 walk 数字出自 C++，不受影响 | **已解决**（分支 `implicit-diffusion`）：改为与 C++ 相同的按格点条件二项抽样；两条回归测试守住 |
+| T25 ✅ | NumPy 的 `_walk` 有两个 bug（`main` 上即有）：抽中移入满格点的 cell 被丢弃；已移动的 cell 被放回待抽池，每 cell 一步平均跳 2.45 次且全部再向 +z 跳一步 | 只影响 NumPy 引擎的随机游走；文档里的 walk 数字出自 C++，不受影响 | **已解决**（2026-12-25，已挑回 `main`）：改为与 C++ 相同的按格点条件二项抽样；`tests/test_walk.py` 守住 |
 
 ## 5. 文库（Zotero）数据问题备忘
 
@@ -218,7 +219,7 @@ mmol/L。格点 vs fsolve 最大差 0.008（目标 ≤ 0.05）；vs GEMS 0.043�
    - Windows + MSVC Build Tools：直接 `pip install -e .`；
    - Windows + MinGW：`pip install -e .`（脚本自动选择 `--compiler=mingw32`，并把 `libwinpthread-1.dll` 复制到 `.pyd` 旁）；本机验证过的组合是 python.org Python + MinGW-w64 8.1（msvcrt）；
    - 没有编译器：`HYDRATICA_NO_CPP=1 pip install -e .`，只用 NumPy 引擎（100³ 会很慢，32³ 可跑）。
-4. 验证：`python -m pytest`（`main` 94 项约 9 分钟；分支 `implicit-diffusion` 138 项约 10 分钟）→ `python -m hydratica.verify_2007`（约 2.5 分钟；分支上含论文 §3.1 的理想扩散）→ `python -m hydratica.c3s_case_2008 --quick`（32³ C₃S 水化，约 30 s，图写到 `docs/figures/`）→ `python -m hydratica.c3s_case_2015 --quick`（2015 参数集，2 h，约 1 s）→ `python -m hydratica.c3s_case_2018`（2018 参数集，7 h，约 15 s）。
+4. 验证：`python -m pytest`（`main` 100 项约 10 分钟；分支 `implicit-diffusion` 138 项约 10 分钟）→ `python -m hydratica.verify_2007`（约 2.5 分钟；分支上含论文 §3.1 的理想扩散）→ `python -m hydratica.c3s_case_2008 --quick`（32³ C₃S 水化，约 30 s，图写到 `docs/figures/`）→ `python -m hydratica.c3s_case_2015 --quick`（2015 参数集，2 h，约 1 s）→ `python -m hydratica.c3s_case_2018`（2018 参数集，7 h，约 15 s）。
 5. 改了 `cpp/core.hpp` 或 `.pyx` 后必须重新构建：`python -m hydratica.cpp.build`。**不要在后台有进程正在使用旧 .pyd 时重建**（Windows 会拒绝覆盖或破坏文件）。
 6. Zotero：换机后数据目录不同，`docs/文献索引.md` 里的附件路径需相应调整；项目本身不依赖 Zotero。
 
